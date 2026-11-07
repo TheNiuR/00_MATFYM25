@@ -47,10 +47,10 @@ class SistemaPrincipal:
             op = input("Opción: ").strip()
             if op == '1': self.prods.agregar_producto()
             elif op == '2': 
-                c = input("Código: ").strip()
+                c = input("Código de barras o nombre exacto: ").strip()
                 self.prods.mostrar_producto(self.prods.buscar_producto(c))
-            elif op == '3': self.prods.actualizar_producto(input("Código: ").strip())
-            elif op == '4': self.prods.eliminar_producto(input("Código: ").strip())
+            elif op == '3': self.prods.actualizar_producto(input("Código de barras o nombre exacto: ").strip())
+            elif op == '4': self.prods.eliminar_producto(input("Código de barras o nombre exacto: ").strip())
             elif op == '5': self.prods.listar_productos()
             elif op == '6': break
 

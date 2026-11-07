@@ -2,6 +2,24 @@ import psycopg2
 import math
 from tabulate import tabulate
 
+CATEGORIAS_PRODUCTO = (
+    "Abarrotes",
+    "Bebidas",
+    "Panadería y pastelería",
+    "Frutas",
+    "Verduras",
+    "Carnes y aves",
+    "Pescados y mariscos",
+    "Lácteos y huevos",
+    "Congelados",
+    "Snacks y confitería",
+    "Aseo del hogar",
+    "Cuidado personal",
+    "Mascotas",
+    "Otros",
+)
+
+
 class GestorProductos:
     def __init__(self, connection, cursor):
         self.connection = connection
@@ -30,7 +48,10 @@ class GestorProductos:
             raise ValueError("El precio de venta no puede ser menor que el precio de compra.")
         if stock_inicial < 0 or stock_minimo < 0:
             raise ValueError("Los stocks no pueden ser negativos.")
-        return codigo_barra.strip(), nombre.strip(), (descripcion or '').strip(), precio_compra, precio_venta, stock_inicial, stock_minimo, categoria.strip()
+        categoria = (categoria or '').strip()
+        if categoria not in CATEGORIAS_PRODUCTO:
+            raise ValueError("Seleccione una categoría válida de la lista.")
+        return codigo_barra.strip(), nombre.strip(), (descripcion or '').strip(), precio_compra, precio_venta, stock_inicial, stock_minimo, categoria
 
     # --- MÉTODOS DE DATOS (Usados por GUI y Consola) ---
     def crear_producto_db(self, codigo_barra, nombre, descripcion, precio_compra, precio_venta, stock_inicial, stock_minimo, categoria):
@@ -71,31 +92,68 @@ class GestorProductos:
 
     def buscar_producto(self, codigo_barra):
         try:
-            sql = """
+            sql_codigo = """
             SELECT codigo_barra, nombre, descripcion, precio_compra, 
                    precio_venta, stock_actual, stock_minimo, categoria
             FROM productos
             WHERE codigo_barra = %s AND activo = 'S'
             """
-            self.cursor.execute(sql, (codigo_barra,))
+            termino = str(codigo_barra or '').strip()
+            self.cursor.execute(sql_codigo, (termino,))
             resultado = self.cursor.fetchone()
-            
-            if resultado:
-                return {
-                    'codigo_barra': resultado[0],
-                    'nombre': resultado[1],
-                    'descripcion': resultado[2] or '',
-                    'precio_compra': float(resultado[3]),
-                    'precio_venta': float(resultado[4]),
-                    'stock_actual': int(resultado[5]),
-                    'stock_minimo': int(resultado[6]),
-                    'categoria': resultado[7] or ''
-                }
-            return None
+            if not resultado and termino:
+                self.cursor.execute(
+                    """
+                    SELECT codigo_barra, nombre, descripcion, precio_compra,
+                           precio_venta, stock_actual, stock_minimo, categoria
+                    FROM productos
+                    WHERE LOWER(nombre) = LOWER(%s) AND activo = 'S'
+                    LIMIT 2
+                    """,
+                    (termino,),
+                )
+                resultados = self.cursor.fetchall()
+                if len(resultados) != 1:
+                    return None
+                resultado = resultados[0]
+            if not resultado:
+                return None
+            return {
+                'codigo_barra': resultado[0],
+                'nombre': resultado[1],
+                'descripcion': resultado[2] or '',
+                'precio_compra': float(resultado[3]),
+                'precio_venta': float(resultado[4]),
+                'stock_actual': int(resultado[5]),
+                'stock_minimo': int(resultado[6]),
+                'categoria': resultado[7] or ''
+            }
         except psycopg2.Error as error:
             self.connection.rollback()
             print(f"✗ Error al buscar producto: {error}")
             return None
+
+    def buscar_productos_db(self, termino):
+        termino = str(termino or '').strip()
+        if not termino:
+            return self.obtener_productos_db()
+        try:
+            self.cursor.execute(
+                """
+                SELECT codigo_barra, nombre, precio_venta, stock_actual, categoria
+                FROM productos
+                WHERE activo = 'S'
+                  AND (codigo_barra ILIKE %s OR nombre ILIKE %s)
+                ORDER BY nombre
+                LIMIT 100
+                """,
+                (f"%{termino}%", f"%{termino}%"),
+            )
+            return self.cursor.fetchall()
+        except psycopg2.Error as error:
+            self.connection.rollback()
+            print(f"\n✗ Error al buscar productos: {error}")
+            return []
 
     def actualizar_producto_db(self, codigo_barra, nombre, descripcion, precio_compra, precio_venta):
         try:
@@ -163,7 +221,7 @@ class GestorProductos:
         print("       AGREGAR NUEVO PRODUCTO")
         print("="*50)
         
-        codigo_barra = input("Código de barras: ").strip()
+        codigo_barra = input("Código de barras (escáner) o identificador interno: ").strip()
         nombre = input("Nombre del producto: ").strip()
         descripcion = input("Descripción: ").strip()
         try:
@@ -175,7 +233,15 @@ class GestorProductos:
             print("✗ Error: Debes ingresar números válidos")
             return
 
-        categoria = input("Categoría: ").strip()
+        print("Categorías:")
+        for indice, opcion in enumerate(CATEGORIAS_PRODUCTO, start=1):
+            print(f"{indice}. {opcion}")
+        try:
+            seleccion = int(input("Seleccione categoría: ").strip())
+            categoria = CATEGORIAS_PRODUCTO[seleccion - 1]
+        except (ValueError, IndexError):
+            print("✗ Seleccione una categoría válida.")
+            return
         exito, msg = self.crear_producto_db(codigo_barra, nombre, descripcion, precio_compra, precio_venta, stock_inicial, stock_minimo, categoria)
         print(f"\n✓ {msg}" if exito else f"\n✗ Error al agregar producto: {msg}")
 

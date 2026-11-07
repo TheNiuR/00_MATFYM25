@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 from tabulate import tabulate
 
 class GestorReportes:
@@ -46,6 +46,38 @@ class GestorReportes:
         ORDER BY m.fecha_registro DESC, m.id_merma DESC
         """
         self.cursor.execute(sql)
+        return self.cursor.fetchall()
+
+    def obtener_movimientos_stock_db(self, fecha_inicio_str=None, fecha_fin_str=None):
+        filtros = []
+        parametros = []
+        if fecha_inicio_str or fecha_fin_str:
+            if not fecha_inicio_str or not fecha_fin_str:
+                raise ValueError("Indique ambas fechas para filtrar los movimientos.")
+            fecha_inicio = datetime.strptime(fecha_inicio_str, '%d/%m/%Y').date()
+            fecha_fin = datetime.strptime(fecha_fin_str, '%d/%m/%Y').date()
+            if fecha_inicio > fecha_fin:
+                raise ValueError("La fecha inicial no puede ser posterior a la fecha final.")
+            filtros.append("m.fecha_hora >= %s AND m.fecha_hora < %s")
+            parametros.extend((fecha_inicio, fecha_fin + timedelta(days=1)))
+
+        where = f"WHERE {' AND '.join(filtros)}" if filtros else ""
+        sql = f"""
+        SELECT
+            TO_CHAR(m.fecha_hora, 'DD/MM/YYYY HH24:MI'),
+            m.codigo_barra,
+            COALESCE(p.nombre, 'Producto eliminado'),
+            m.tipo_movimiento,
+            m.cantidad,
+            m.usuario,
+            COALESCE(m.observaciones, '')
+        FROM movimientos_stock AS m
+        LEFT JOIN productos AS p ON p.codigo_barra = m.codigo_barra
+        {where}
+        ORDER BY m.fecha_hora DESC NULLS LAST, m.id_movimiento DESC
+        LIMIT 500
+        """
+        self.cursor.execute(sql, tuple(parametros))
         return self.cursor.fetchall()
 
     # --- MÉTODOS DE CONSOLA ---

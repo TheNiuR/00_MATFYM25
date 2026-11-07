@@ -1,8 +1,9 @@
 import tkinter as tk
 from tkinter import ttk, messagebox
 from datetime import datetime
+import psycopg2
 from models.conexion import Database
-from models.productos import GestorProductos
+from models.productos import GestorProductos, CATEGORIAS_PRODUCTO
 from models.ventas import GestorVentas
 from models.inventario import GestorInventario
 from models.reportes import GestorReportes
@@ -68,6 +69,7 @@ class AplicacionGUI:
         ttk.Label(frame_top, text="Código de Barra:").grid(row=0, column=0, padx=5, pady=5)
         self.pos_codigo = ttk.Entry(frame_top, width=20)
         self.pos_codigo.grid(row=0, column=1, padx=5, pady=5)
+        self.pos_codigo.bind("<Return>", self._pos_agregar_al_presionar_enter)
 
         ttk.Label(frame_top, text="Cantidad:").grid(row=0, column=2, padx=5, pady=5)
         self.pos_cantidad = ttk.Entry(frame_top, width=10)
@@ -108,8 +110,12 @@ class AplicacionGUI:
 
         prod = self.prods.buscar_producto(codigo)
         if not prod:
-            messagebox.showwarning("No encontrado", "El producto no existe o está inactivo.")
+            messagebox.showwarning(
+                "No encontrado",
+                "No se encontró un producto único. Ingrese su código de barras o el nombre exacto.",
+            )
             return
+        codigo = prod['codigo_barra']
         if cant <= 0:
             messagebox.showwarning("Cantidad inválida", "La cantidad debe ser mayor a cero.")
             return
@@ -149,6 +155,11 @@ class AplicacionGUI:
         self.lbl_total.config(text=f"TOTAL: ${self.total_venta:,.0f} CLP")
         self.pos_codigo.delete(0, 'end')
 
+    def _pos_agregar_al_presionar_enter(self, event):
+        if event.keysym == "Return":
+            self.pos_agregar_item()
+            return "break"
+
     def pos_limpiar(self):
         self.carrito.clear()
         self.total_venta = 0.0
@@ -165,6 +176,7 @@ class AplicacionGUI:
             messagebox.showinfo("Venta Exitosa", f"Ticket #{res} registrado.\nTotal pagado: ${self.total_venta:,.0f} CLP")
             self.pos_limpiar()
             self.cargar_tabla_productos()
+            self.cargar_movimientos_stock()
         else:
             messagebox.showerror("Error en Venta", res)
 
@@ -180,9 +192,31 @@ class AplicacionGUI:
         for i, campo in enumerate(campos):
             r, c = divmod(i, 4)
             ttk.Label(frame_form, text=campo + ":").grid(row=r, column=c*2, sticky='e', padx=4, pady=4)
-            ent = ttk.Entry(frame_form, width=16)
+            if campo == "Categoría":
+                ent = ttk.Combobox(frame_form, width=14, values=CATEGORIAS_PRODUCTO, state="readonly")
+                ent.set(CATEGORIAS_PRODUCTO[0])
+            else:
+                ent = ttk.Entry(frame_form, width=16)
             ent.grid(row=r, column=c*2+1, padx=4, pady=4)
             self.entradas_prod[campo] = ent
+        self.entradas_prod["Código"].bind("<Return>", self._enfocar_nombre_producto)
+
+        frame_busqueda = ttk.Frame(self.tab_prods)
+        frame_busqueda.pack(fill='x', padx=10, pady=(2, 0))
+        ttk.Label(frame_busqueda, text="Buscar por nombre o código:").pack(side='left', padx=5)
+        self.prod_busqueda = ttk.Entry(frame_busqueda, width=30)
+        self.prod_busqueda.pack(side='left', padx=5)
+        self.prod_busqueda.bind("<Return>", self.buscar_productos_desde_entrada)
+        ttk.Button(
+            frame_busqueda,
+            text="Buscar",
+            command=lambda: self.cargar_tabla_productos(self.prod_busqueda.get()),
+        ).pack(side='left', padx=5)
+        ttk.Button(
+            frame_busqueda,
+            text="Mostrar todos",
+            command=lambda: self.limpiar_busqueda_productos(),
+        ).pack(side='left', padx=5)
 
         frame_btns = ttk.Frame(self.tab_prods)
         frame_btns.pack(fill='x', padx=10, pady=5)
@@ -198,11 +232,30 @@ class AplicacionGUI:
         self.tree_prods.pack(fill='both', expand=True, padx=10, pady=5)
         self.cargar_tabla_productos()
 
-    def cargar_tabla_productos(self):
+    def cargar_tabla_productos(self, termino=""):
         for item in self.tree_prods.get_children():
             self.tree_prods.delete(item)
-        for r in self.prods.obtener_productos_db():
+        productos = (
+            self.prods.buscar_productos_db(termino)
+            if termino.strip()
+            else self.prods.obtener_productos_db()
+        )
+        for r in productos:
             self.tree_prods.insert("", "end", values=(r[0], r[1], f"${float(r[2]):,.0f}", r[3], r[4]))
+
+    def limpiar_busqueda_productos(self):
+        self.prod_busqueda.delete(0, 'end')
+        self.cargar_tabla_productos()
+
+    def _enfocar_nombre_producto(self, event):
+        if event.keysym == "Return":
+            self.entradas_prod["Nombre"].focus_set()
+            return "break"
+
+    def buscar_productos_desde_entrada(self, event):
+        if event.keysym == "Return":
+            self.cargar_tabla_productos(self.prod_busqueda.get())
+            return "break"
 
     def gui_agregar_prod(self):
         try:
@@ -214,8 +267,13 @@ class AplicacionGUI:
             )
             if exito:
                 messagebox.showinfo("Éxito", msg)
-                for entry in e.values(): entry.delete(0, 'end')
+                for campo, entry in e.items():
+                    if campo == "Categoría":
+                        entry.set(CATEGORIAS_PRODUCTO[0])
+                    else:
+                        entry.delete(0, 'end')
                 self.cargar_tabla_productos()
+                self.cargar_movimientos_stock()
             else:
                 messagebox.showerror("Error", msg)
         except ValueError:
@@ -246,9 +304,10 @@ class AplicacionGUI:
         self.inv_tipo.set("ENTRADA")
         self.inv_tipo.grid(row=0, column=1, pady=5, padx=5, sticky='w')
 
-        ttk.Label(frame, text="Código de Barra:").grid(row=1, column=0, sticky='e', pady=5, padx=5)
+        ttk.Label(frame, text="Código o nombre exacto:").grid(row=1, column=0, sticky='e', pady=5, padx=5)
         self.inv_cod = ttk.Entry(frame, width=28)
         self.inv_cod.grid(row=1, column=1, pady=5, padx=5, sticky='w')
+        self.inv_cod.bind("<Return>", self._enfocar_cantidad)
 
         ttk.Label(frame, text="Cantidad:").grid(row=2, column=0, sticky='e', pady=5, padx=5)
         self.inv_cant = ttk.Entry(frame, width=28)
@@ -259,6 +318,33 @@ class AplicacionGUI:
         self.inv_motivo.grid(row=3, column=1, pady=5, padx=5, sticky='w')
 
         ttk.Button(frame, text="Ejecutar Movimiento", command=self.gui_registrar_movimiento).grid(row=4, column=1, pady=15, sticky='w')
+
+        columnas = ("Fecha", "Código", "Producto", "Tipo", "Cantidad", "Usuario", "Observación")
+        self.tree_movimientos = ttk.Treeview(self.tab_inv, columns=columnas, show='headings', height=7)
+        for columna in columnas:
+            self.tree_movimientos.heading(columna, text=columna)
+            self.tree_movimientos.column(columna, width=130, anchor='center')
+        self.tree_movimientos.pack(fill='both', expand=True, padx=10, pady=(0, 10))
+        scrollbar = ttk.Scrollbar(self.tab_inv, orient='horizontal', command=self.tree_movimientos.xview)
+        scrollbar.pack(fill='x', padx=10, pady=(0, 8))
+        self.tree_movimientos.configure(xscrollcommand=scrollbar.set)
+        self.cargar_movimientos_stock()
+
+    def cargar_movimientos_stock(self, fecha_inicio=None, fecha_fin=None):
+        try:
+            datos = self.reps.obtener_movimientos_stock_db(fecha_inicio, fecha_fin)
+        except (ValueError, psycopg2.Error) as error:
+            messagebox.showerror("Error", f"No se pudieron cargar los movimientos de stock:\n{error}")
+            return
+        for item in self.tree_movimientos.get_children():
+            self.tree_movimientos.delete(item)
+        for fila in datos:
+            self.tree_movimientos.insert("", "end", values=[str(valor) for valor in fila])
+
+    def _enfocar_cantidad(self, event):
+        if event.keysym == "Return":
+            self.inv_cant.focus_set()
+            return "break"
 
     def gui_registrar_movimiento(self):
         tipo = self.inv_tipo.get()
@@ -274,6 +360,15 @@ class AplicacionGUI:
             messagebox.showerror("Error", "La cantidad debe ser mayor a cero.")
             return
 
+        producto = self.prods.buscar_producto(cod)
+        if not producto:
+            messagebox.showwarning(
+                "Producto no encontrado",
+                "Ingrese un código de barras o el nombre exacto de un único producto.",
+            )
+            return
+        cod = producto['codigo_barra']
+
         if tipo == "ENTRADA":
             exito, msg = self.inv.registrar_entrada_db(cod, cant, motivo)
         elif tipo == "SALIDA":
@@ -287,6 +382,7 @@ class AplicacionGUI:
             self.inv_cant.delete(0, 'end')
             self.inv_motivo.delete(0, 'end')
             self.cargar_tabla_productos()
+            self.cargar_movimientos_stock()
         else:
             messagebox.showerror("Error", msg)
 
@@ -301,20 +397,31 @@ class AplicacionGUI:
         ttk.Button(frame_top, text="Top 10 Más Vendidos", command=lambda: self.gui_mostrar_reporte("top")).pack(side='left', padx=5)
         ttk.Button(frame_top, text="Alerta Bajo Stock", command=lambda: self.gui_mostrar_reporte("stock")).pack(side='left', padx=5)
         ttk.Button(frame_top, text="Registro de Mermas", command=lambda: self.gui_mostrar_reporte("mermas")).pack(side='left', padx=5)
+        ttk.Button(
+            frame_top,
+            text="Movimientos de Stock",
+            command=self.gui_mostrar_movimientos_stock,
+        ).pack(side='left', padx=5)
 
-        # Balance por fechas
+        frame_fechas = ttk.Frame(self.tab_reps, padding=(10, 0, 10, 5))
+        frame_fechas.pack(fill='x')
+
         hoy = datetime.now().strftime('%d/%m/%Y')
-        ttk.Label(frame_top, text="Desde:").pack(side='left', padx=(20, 2))
-        self.rep_fi = ttk.Entry(frame_top, width=11)
+        ttk.Label(frame_fechas, text="Desde:").pack(side='left', padx=(5, 2))
+        self.rep_fi = ttk.Entry(frame_fechas, width=11)
         self.rep_fi.insert(0, hoy)
         self.rep_fi.pack(side='left')
 
-        ttk.Label(frame_top, text="Hasta:").pack(side='left', padx=2)
-        self.rep_ff = ttk.Entry(frame_top, width=11)
+        ttk.Label(frame_fechas, text="Hasta:").pack(side='left', padx=2)
+        self.rep_ff = ttk.Entry(frame_fechas, width=11)
         self.rep_ff.insert(0, hoy)
         self.rep_ff.pack(side='left')
 
-        ttk.Button(frame_top, text="Calcular Balance", command=self.gui_calcular_balance).pack(side='left', padx=5)
+        ttk.Button(
+            frame_fechas,
+            text="Calcular Balance",
+            command=self.gui_calcular_balance,
+        ).pack(side='left', padx=5)
 
         self.tree_reps = ttk.Treeview(self.tab_reps, show='headings', height=16)
         self.tree_reps.pack(fill='both', expand=True, padx=10, pady=(10, 0))
@@ -349,9 +456,28 @@ class AplicacionGUI:
     def gui_calcular_balance(self):
         try:
             g, p, n = self.reps.obtener_balance_db(self.rep_fi.get().strip(), self.rep_ff.get().strip())
+            self.gui_mostrar_movimientos_stock()
             messagebox.showinfo("Balance del Período", f"Ganancias Ventas: ${g:,.0f}\nPérdidas Mermas: ${p:,.0f}\n\nBALANCE NETO: ${n:,.0f}")
         except Exception as e:
             messagebox.showerror("Error", f"Formato de fecha inválido (Use DD/MM/YYYY):\n{e}")
+
+    def gui_mostrar_movimientos_stock(self):
+        self.tree_reps.config(columns=("Fecha", "Código", "Producto", "Tipo", "Cantidad", "Usuario", "Observación"))
+        for columna in self.tree_reps["columns"]:
+            self.tree_reps.heading(columna, text=columna)
+            self.tree_reps.column(columna, width=130, anchor='center')
+        for item in self.tree_reps.get_children():
+            self.tree_reps.delete(item)
+        try:
+            datos = self.reps.obtener_movimientos_stock_db(
+                self.rep_fi.get().strip(),
+                self.rep_ff.get().strip(),
+            )
+        except (ValueError, psycopg2.Error) as error:
+            messagebox.showerror("Error", f"No se pudieron consultar los movimientos:\n{error}")
+            return
+        for fila in datos:
+            self.tree_reps.insert("", "end", values=[str(valor) for valor in fila])
 
     def al_cerrar(self):
         self.db.desconectar()
