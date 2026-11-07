@@ -1,5 +1,5 @@
 import os
-import tkinter as tk
+import customtkinter as ctk
 from models.conexion import Database
 from models.productos import GestorProductos
 from models.ventas import GestorVentas
@@ -83,7 +83,7 @@ if __name__ == "__main__":
             app = SistemaPrincipal()
             app.ejecutar()
         else:
-            root = tk.Tk()
+            root = ctk.CTk()
             root.title("Sistema de Gestión")
             app_gui = AplicacionGUI(root)
             root.mainloop()
