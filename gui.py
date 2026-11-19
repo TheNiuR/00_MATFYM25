@@ -410,7 +410,7 @@ class AplicacionGUI:
                             ),
                         )
                         break
-                self.lbl_total.config(text=f"TOTAL: {_formatear_precio_clp(self.total_venta)}")
+                self.lbl_total.configure(text=f"TOTAL: {_formatear_precio_clp(self.total_venta)}")
                 self._pos_limpiar_producto()
                 return
 
@@ -435,7 +435,7 @@ class AplicacionGUI:
                 _formatear_precio_clp(subtotal),
             ),
         )
-        self.lbl_total.config(text=f"TOTAL: {_formatear_precio_clp(self.total_venta)}")
+        self.lbl_total.configure(text=f"TOTAL: {_formatear_precio_clp(self.total_venta)}")
         self._pos_limpiar_producto()
 
     def _pos_agregar_al_presionar_enter(self, event):
@@ -448,7 +448,7 @@ class AplicacionGUI:
         self.total_venta = 0.0
         for item in self.tree_pos.get_children():
             self.tree_pos.delete(item)
-        self.lbl_total.config(text="TOTAL: $0 CLP")
+        self.lbl_total.configure(text="TOTAL: $0 CLP")
 
     def _pos_item_seleccionado(self):
         seleccion = self.tree_pos.selection()
@@ -498,7 +498,7 @@ class AplicacionGUI:
                 _formatear_precio_clp(item["subtotal"]),
             ),
         )
-        self.lbl_total.config(text=f"TOTAL: {_formatear_precio_clp(self.total_venta)}")
+        self.lbl_total.configure(text=f"TOTAL: {_formatear_precio_clp(self.total_venta)}")
 
     def pos_eliminar_producto(self):
         fila, item = self._pos_item_seleccionado()
@@ -508,7 +508,7 @@ class AplicacionGUI:
         self.carrito.remove(item)
         self.total_venta -= item["subtotal"]
         self.tree_pos.delete(fila)
-        self.lbl_total.config(text=f"TOTAL: {_formatear_precio_clp(self.total_venta)}")
+        self.lbl_total.configure(text=f"TOTAL: {_formatear_precio_clp(self.total_venta)}")
 
     def pos_finalizar(self):
         if not self.carrito:
@@ -516,13 +516,16 @@ class AplicacionGUI:
             return
         exito, res = self.ventas.procesar_venta_db(self.carrito, self.total_venta, self.pos_metodo.get())
         if exito:
+            total_pagado = self.total_venta
+            self.pos_limpiar()
+            self.pos_cantidad.delete(0, "end")
+            self.pos_cantidad.insert(0, "1")
+            self.cargar_tabla_productos()
             messagebox.showinfo(
                 "Venta Exitosa",
-                f"Ticket #{res} registrado.\nTotal pagado: {_formatear_precio_clp(self.total_venta)}",
+                f"Ticket #{res} registrado.\nTotal pagado: {_formatear_precio_clp(total_pagado)}",
             )
-            self.pos_limpiar()
-            self.cargar_tabla_productos()
-            self.cargar_movimientos_stock()
+            self.pos_codigo.focus_set()
         else:
             messagebox.showerror("Error en Venta", res)
 
@@ -724,6 +727,8 @@ class AplicacionGUI:
         try:
             datos = self.reps.obtener_movimientos_stock_db(fecha_inicio, fecha_fin)
         except (ValueError, psycopg2.Error) as error:
+            if isinstance(error, psycopg2.Error):
+                self.db.connection.rollback()
             messagebox.showerror("Error", f"No se pudieron cargar los movimientos de stock:\n{error}")
             return
         for item in self.tree_movimientos.get_children():

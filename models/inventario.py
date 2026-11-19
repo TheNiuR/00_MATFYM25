@@ -30,13 +30,24 @@ class GestorInventario:
                 return False, "La cantidad de entrada debe ser mayor a cero."
             codigo = codigo.strip()
             self.cursor.execute(
-                "SELECT 1 FROM productos WHERE codigo_barra = %s AND activo = 'S' FOR UPDATE",
+                "SELECT stock_actual FROM productos WHERE codigo_barra = %s AND activo = 'S' FOR UPDATE",
                 (codigo,),
             )
-            if not self.cursor.fetchone():
+            producto = self.cursor.fetchone()
+            if not producto:
                 self.connection.rollback()
                 return False, "El producto no existe o está inactivo."
+            stock_anterior = int(producto[0])
             self.cursor.execute("CALL sp_registrar_entrada(%s, %s, %s, %s)", (codigo, cant, usuario, obs))
+            self.cursor.execute(
+                "SELECT stock_actual FROM productos WHERE codigo_barra = %s AND activo = 'S'",
+                (codigo,),
+            )
+            stock_actualizado = self.cursor.fetchone()
+            if not stock_actualizado or int(stock_actualizado[0]) != stock_anterior + cant:
+                raise psycopg2.DatabaseError(
+                    "El procedimiento de entrada no aplicó el cambio de stock esperado."
+                )
             self.connection.commit()
             return True, "Entrada registrada exitosamente"
         except psycopg2.Error as e:
@@ -109,7 +120,17 @@ class GestorInventario:
             if cant > int(producto[0]):
                 self.connection.rollback()
                 return False, f"Stock insuficiente para merma (Actual: {producto[0]})"
+            stock_anterior = int(producto[0])
             self.cursor.execute("CALL sp_registrar_merma(%s, %s, %s, %s)", (codigo, cant, motivo.upper(), detalle))
+            self.cursor.execute(
+                "SELECT stock_actual FROM productos WHERE codigo_barra = %s AND activo = 'S'",
+                (codigo,),
+            )
+            stock_actualizado = self.cursor.fetchone()
+            if not stock_actualizado or int(stock_actualizado[0]) != stock_anterior - cant:
+                raise psycopg2.DatabaseError(
+                    "El procedimiento de merma no aplicó el cambio de stock esperado."
+                )
             self.connection.commit()
             return True, "Merma registrada exitosamente"
         except psycopg2.Error as e:

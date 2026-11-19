@@ -1,4 +1,5 @@
 import os
+import sys
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -6,7 +7,10 @@ import psycopg2
 from dotenv import load_dotenv
 
 
-env_path = Path(__file__).resolve().parent.parent / ".env"
+if getattr(sys, "frozen", False):
+    env_path = Path(sys.executable).resolve().parent / ".env"
+else:
+    env_path = Path(__file__).resolve().parent.parent / ".env"
 load_dotenv(dotenv_path=env_path)
 
 

@@ -2,6 +2,9 @@ import hashlib
 import io
 import json
 import os
+import threading
+import time
+from collections import deque
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlencode, urlsplit
@@ -10,9 +13,31 @@ from urllib.request import Request, urlopen
 from PIL import Image
 
 
-_USER_AGENT = "InacapSupermercado/1.0 (desktop inventory application)"
+_API_BASE_URL = "https://world.openfoodfacts.org/api/v3"
+_PRODUCT_QUERY_LIMIT = 15
+_API_WINDOW_SECONDS = 60
 _MAX_IMAGE_BYTES = 8 * 1024 * 1024
 _CACHE_DIR = Path(os.getenv("LOCALAPPDATA", Path.home())) / "InacapSupermercado" / "product_images"
+_api_request_times = deque()
+_api_request_lock = threading.Lock()
+
+
+def _user_agent():
+    contact_email = os.getenv("OPENFOODFACTS_CONTACT_EMAIL", "").strip()
+    if contact_email:
+        return f"InacapSupermercado/1.0 ({contact_email})"
+    return "InacapSupermercado/1.0 (desktop inventory application)"
+
+
+def _permitir_consulta_producto():
+    ahora = time.monotonic()
+    with _api_request_lock:
+        while _api_request_times and ahora - _api_request_times[0] >= _API_WINDOW_SECONDS:
+            _api_request_times.popleft()
+        if len(_api_request_times) >= _PRODUCT_QUERY_LIMIT:
+            return False
+        _api_request_times.append(ahora)
+        return True
 
 
 def _cache_path(identifier):
@@ -21,49 +46,52 @@ def _cache_path(identifier):
 
 
 def _get_json(url):
-    request = Request(url, headers={"User-Agent": _USER_AGENT})
+    request = Request(url, headers={"User-Agent": _user_agent()})
     with urlopen(request, timeout=6) as response:
-        return json.loads(response.read(2_000_000).decode("utf-8"))
+        datos = json.loads(response.read(2_000_000).decode("utf-8"))
+    if not isinstance(datos, dict):
+        raise ValueError("La respuesta de Open Food Facts no tiene el formato esperado.")
+    return datos
 
 
-def _find_image_url(barcode, product_name):
-    if barcode:
-        url = (
-            "https://world.openfoodfacts.org/api/v2/product/"
-            f"{quote(barcode, safe='')}.json?fields=product_name,image_front_url,image_url"
-        )
-        try:
-            data = _get_json(url)
-            if data.get("status") == 1:
-                product = data.get("product", {})
-                image_url = product.get("image_front_url") or product.get("image_url")
-                if image_url:
-                    return image_url
-        except (HTTPError, URLError, TimeoutError, ValueError, OSError):
-            pass
+def _find_image_url(barcode):
+    barcode = str(barcode or "").strip()
+    if not barcode or not _permitir_consulta_producto():
+        return None
 
-    if product_name:
-        query = urlencode({
-            "search_terms": product_name,
-            "search_simple": 1,
-            "action": "process",
-            "json": 1,
-            "page_size": 1,
-            "fields": "product_name,image_front_url,image_url",
-        })
-        try:
-            results = _get_json(f"https://world.openfoodfacts.org/cgi/search.pl?{query}")
-            products = results.get("products", [])
-            if products:
-                product = products[0]
-                return product.get("image_front_url") or product.get("image_url")
-        except (HTTPError, URLError, TimeoutError, ValueError, OSError):
-            return None
-    return None
+    query = urlencode({"fields": "code,selected_images"})
+    url = f"{_API_BASE_URL}/product/{quote(barcode, safe='')}?{query}"
+    try:
+        data = _get_json(url)
+    except (HTTPError, URLError, TimeoutError, ValueError, OSError):
+        return None
+
+    product = data.get("product")
+    if data.get("status") != "success" or not isinstance(product, dict):
+        return None
+    selected_images = product.get("selected_images")
+    if not isinstance(selected_images, dict):
+        return None
+    front = selected_images.get("front")
+    if not isinstance(front, dict):
+        return None
+    display = front.get("display")
+    if not isinstance(display, dict):
+        return None
+
+    for language in ("es", "en"):
+        image_url = display.get(language)
+        if isinstance(image_url, str) and image_url:
+            return image_url
+    return next(
+        (image_url for image_url in display.values() if isinstance(image_url, str) and image_url),
+        None,
+    )
 
 
 def obtener_imagen_producto(codigo_barra, nombre):
-    cache_id = str(codigo_barra or nombre or "").strip().lower()
+    barcode = str(codigo_barra or "").strip()
+    cache_id = barcode.lower() or str(nombre or "").strip().lower()
     if not cache_id:
         return None
 
@@ -76,7 +104,10 @@ def obtener_imagen_producto(codigo_barra, nombre):
         except (OSError, ValueError):
             cache_path.unlink(missing_ok=True)
 
-    image_url = _find_image_url(str(codigo_barra or "").strip(), str(nombre or "").strip())
+    if not barcode:
+        return None
+
+    image_url = _find_image_url(barcode)
     if not image_url:
         return None
     image_host = urlsplit(image_url)
@@ -86,9 +117,15 @@ def obtener_imagen_producto(codigo_barra, nombre):
     ):
         return None
 
-    request = Request(image_url, headers={"User-Agent": _USER_AGENT})
+    request = Request(image_url, headers={"User-Agent": _user_agent()})
     try:
         with urlopen(request, timeout=8) as response:
+            final_host = urlsplit(response.geturl())
+            if final_host.scheme != "https" or not (
+                final_host.hostname == "openfoodfacts.org"
+                or (final_host.hostname and final_host.hostname.endswith(".openfoodfacts.org"))
+            ):
+                return None
             content_type = response.headers.get("Content-Type", "")
             if not content_type.startswith("image/"):
                 return None
