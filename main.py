@@ -17,7 +17,7 @@ class SistemaPrincipal:
         self.prods = GestorProductos(self.db.connection, self.db.cursor)
         self.ventas = GestorVentas(self.db.connection, self.db.cursor, self.prods)
         self.inv = GestorInventario(self.db.connection, self.db.cursor, self.prods)
-        self.reps = GestorReportes(self.db.cursor)
+        self.reps = GestorReportes(self.db.cursor, self.db.connection)
 
     def ejecutar(self):
         while True:
@@ -67,14 +67,16 @@ class SistemaPrincipal:
     def menu_reportes(self):
         while True:
             print("\n--- REPORTES ---")
-            print("1. Balance  2. Diario  3. Top Ventas  4. Stock Bajo  5. Mermas  6. Volver")
+            print("1. Balance  2. Diario  3. Top Ventas  4. Stock Bajo  5. Mermas  6. Movimientos  7. Ventas y Detalles  8. Volver")
             op = input("Opción: ").strip()
             if op == '1': self.reps.calcular_ganancias()
             elif op == '2': self.reps.ventas_diarias()
             elif op == '3': self.reps.mas_vendidos()
             elif op == '4': self.reps.bajo_stock()
             elif op == '5': self.reps.mermas()
-            elif op == '6': break
+            elif op == '6': self.reps.movimientos_stock()
+            elif op == '7': self.reps.historial_ventas()
+            elif op == '8': break
 
 if __name__ == "__main__":
     try:

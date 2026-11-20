@@ -1,6 +1,13 @@
 import psycopg2
 from decimal import Decimal, InvalidOperation
 
+MOTIVOS_MERMA = (
+    "VENCIDO",
+    "DAÑO",
+    "ROBO",
+    "OTRO",
+)
+
 
 def _validar_cantidad(cantidad):
     try:
@@ -29,6 +36,7 @@ class GestorInventario:
             if cant <= 0:
                 return False, "La cantidad de entrada debe ser mayor a cero."
             codigo = codigo.strip()
+            obs = str(obs or "").strip()[:255]
             self.cursor.execute(
                 "SELECT stock_actual FROM productos WHERE codigo_barra = %s AND activo = 'S' FOR UPDATE",
                 (codigo,),
@@ -66,6 +74,7 @@ class GestorInventario:
 
         try:
             codigo = codigo.strip()
+            motivo = str(motivo or "").strip()[:255]
             sql_upd = """
             UPDATE productos
             SET stock_actual = stock_actual - %s
@@ -97,7 +106,7 @@ class GestorInventario:
             return False, str(e)
 
     def registrar_merma_db(self, codigo, cant, motivo, detalle):
-        if not codigo or not codigo.strip():
+        if not codigo or not str(codigo).strip():
             return False, "El código de barras es obligatorio."
         try:
             cant = _validar_cantidad(cant)
@@ -105,9 +114,13 @@ class GestorInventario:
             return False, str(error)
         if cant <= 0:
             return False, "La cantidad de merma debe ser mayor a cero."
+        motivo_limpio = str(motivo or "").strip().upper()[:100]
+        if not motivo_limpio:
+            return False, "El motivo de la merma es obligatorio."
+        detalle = str(detalle or "").strip()[:255]
 
         try:
-            codigo = codigo.strip()
+            codigo = str(codigo).strip()
             self.cursor.execute(
                 "SELECT stock_actual FROM productos "
                 "WHERE codigo_barra = %s AND activo = 'S' FOR UPDATE",
@@ -121,7 +134,7 @@ class GestorInventario:
                 self.connection.rollback()
                 return False, f"Stock insuficiente para merma (Actual: {producto[0]})"
             stock_anterior = int(producto[0])
-            self.cursor.execute("CALL sp_registrar_merma(%s, %s, %s, %s)", (codigo, cant, motivo.upper(), detalle))
+            self.cursor.execute("CALL sp_registrar_merma(%s, %s, %s, %s)", (codigo, cant, motivo_limpio, detalle))
             self.cursor.execute(
                 "SELECT stock_actual FROM productos WHERE codigo_barra = %s AND activo = 'S'",
                 (codigo,),
@@ -139,43 +152,50 @@ class GestorInventario:
 
     # --- MÉTODOS DE CONSOLA ---
     def registrar_entrada(self):
-        codigo = input("Código: ").strip()
+        codigo = input("Código o nombre exacto: ").strip()
         prod = self.gestor_productos.buscar_producto(codigo)
-        if not prod: print("✗ No existe"); return
-        
+        if not prod:
+            print("✗ No existe")
+            return
+
         self.gestor_productos.mostrar_producto(prod)
         try:
             cant = int(input("Cantidad a ingresar: "))
             obs = input("Observación: ")
-            exito, msg = self.registrar_entrada_db(codigo, cant, obs)
+            exito, msg = self.registrar_entrada_db(prod['codigo_barra'], cant, obs)
             print(f"✓ {msg}" if exito else f"✗ Error: {msg}")
         except ValueError:
             print("✗ Cantidad inválida")
 
     def registrar_salida(self):
-        codigo = input("Código: ").strip()
+        codigo = input("Código o nombre exacto: ").strip()
         prod = self.gestor_productos.buscar_producto(codigo)
-        if not prod: print("✗ No existe"); return
+        if not prod:
+            print("✗ No existe")
+            return
 
         self.gestor_productos.mostrar_producto(prod)
         try:
             cant = int(input("Cantidad a retirar: "))
             motivo = input("Motivo: ")
-            exito, msg = self.registrar_salida_db(codigo, cant, motivo)
+            exito, msg = self.registrar_salida_db(prod['codigo_barra'], cant, motivo)
             print(f"✓ {msg}" if exito else f"✗ Error: {msg}")
         except ValueError:
             print("✗ Cantidad inválida")
 
     def registrar_merma(self):
-        codigo = input("Código: ").strip()
+        codigo = input("Código o nombre exacto: ").strip()
         prod = self.gestor_productos.buscar_producto(codigo)
-        if not prod: print("✗ No existe"); return
+        if not prod:
+            print("✗ No existe")
+            return
 
+        self.gestor_productos.mostrar_producto(prod)
         try:
             cant = int(input("Cantidad perdida: "))
-            motivo = input("Motivo (Vencido/Daño/Robo): ").upper()
-            detalle = input("Detalle: ")
-            exito, msg = self.registrar_merma_db(codigo, cant, motivo, detalle)
+            motivo = input("Motivo (Vencido/Daño/Robo/Otro): ").strip().upper() or "OTRO"
+            detalle = input("Detalle: ").strip()
+            exito, msg = self.registrar_merma_db(prod['codigo_barra'], cant, motivo, detalle)
             print(f"✓ {msg}" if exito else f"✗ Error: {msg}")
         except ValueError:
             print("✗ Cantidad inválida")

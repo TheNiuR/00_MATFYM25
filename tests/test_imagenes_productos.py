@@ -117,6 +117,23 @@ class ImagenesProductosTests(unittest.TestCase):
 
             self.assertEqual(list(Path(cache_dir).iterdir()), [])
 
+    def test_generar_imagen_ia_producto_crea_referencia_visual(self):
+        with tempfile.TemporaryDirectory() as cache_dir, tempfile.TemporaryDirectory() as prods_dir:
+            with patch.object(imagenes, "_CACHE_DIR", Path(cache_dir)), patch.object(
+                imagenes, "_ASSETS_PRODUCTOS_DIR", Path(prods_dir)
+            ):
+                ruta = imagenes.generar_imagen_ia_producto(
+                    "7809999000111",
+                    "Café Molido Selección 250g",
+                    categoria="Abarrotes",
+                    descripcion="Café tostado natural",
+                    forzar=True,
+                )
+                self.assertIsNotNone(ruta)
+                self.assertTrue(ruta.is_file())
+                with Image.open(ruta) as img:
+                    self.assertEqual(img.size, (480, 480))
+
 
 if __name__ == "__main__":
     unittest.main()

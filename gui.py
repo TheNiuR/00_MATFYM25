@@ -1,6 +1,9 @@
+import csv
+import tempfile
+import webbrowser
 import tkinter as tk
-from tkinter import ttk, messagebox
-from datetime import datetime
+from tkinter import ttk, messagebox, filedialog
+from datetime import datetime, timedelta
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal
 from pathlib import Path
@@ -10,9 +13,14 @@ import customtkinter as ctk
 from PIL import Image
 from models.conexion import Database
 from models.productos import GestorProductos, CATEGORIAS_PRODUCTO
-from models.imagenes_productos import obtener_imagen_producto
-from models.ventas import GestorVentas
-from models.inventario import GestorInventario
+from models.imagenes_productos import obtener_imagen_producto, generar_imagen_ia_producto
+from models.ventas import (
+    GestorVentas,
+    calcular_desglose_iva,
+    generar_texto_boleta,
+    generar_html_boleta,
+)
+from models.inventario import GestorInventario, MOTIVOS_MERMA
 from models.reportes import GestorReportes
 
 
@@ -55,22 +63,6 @@ class AplicacionGUI:
         self._image_request_id = 0
         self._product_image = None
         self._image_views = []
-        self._fallback_images = {
-            "Abarrotes": "🛒",
-            "Bebidas": "🥤",
-            "Panadería y pastelería": "🥖",
-            "Frutas": "🍎",
-            "Verduras": "🥬",
-            "Carnes y aves": "🥩",
-            "Pescados y mariscos": "🐟",
-            "Lácteos y huevos": "🥛",
-            "Congelados": "🧊",
-            "Snacks y confitería": "🍪",
-            "Aseo del hogar": "🧽",
-            "Cuidado personal": "🧴",
-            "Mascotas": "🐾",
-            "Otros": "📦",
-        }
 
         style = ttk.Style(self.root)
         try:
@@ -114,10 +106,10 @@ class AplicacionGUI:
         self.prods = GestorProductos(self.db.connection, self.db.cursor)
         self.ventas = GestorVentas(self.db.connection, self.db.cursor, self.prods)
         self.inv = GestorInventario(self.db.connection, self.db.cursor, self.prods)
-        self.reps = GestorReportes(self.db.cursor)
+        self.reps = GestorReportes(self.db.cursor, self.db.connection)
 
         self.carrito = []
-        self.total_venta = 0.0
+        self.total_venta = Decimal("0")
 
         # Configurar cierre limpio de la conexión
         self.root.protocol("WM_DELETE_WINDOW", self.al_cerrar)
@@ -169,6 +161,10 @@ class AplicacionGUI:
         self._construir_tab_productos()
         self._construir_tab_inventario()
         self._construir_tab_reportes()
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.after(400, lambda: self.root.attributes("-topmost", False))
+        self.root.focus_force()
 
     # ==========================================
     # PESTAÑA 1: PUNTO DE VENTA
@@ -219,16 +215,27 @@ class AplicacionGUI:
             self.tree_pos.heading(c, text=c)
             self.tree_pos.column(c, width=150, anchor='center')
         self.tree_pos.grid(row=0, column=0, sticky="nsew", padx=(0, 12))
+        self.tree_pos.bind("<<TreeviewSelect>>", self._pos_seleccionado)
         self._crear_vista_imagen(contenido, row=0, column=1)
         controles_carrito = ctk.CTkFrame(contenido, fg_color="transparent")
         controles_carrito.grid(row=1, column=0, sticky="w", pady=(8, 0))
         ctk.CTkButton(
             controles_carrito,
-            text="Restar 1 unidad",
+            text="+1 unidad",
+            command=self.pos_sumar_unidad,
+            fg_color="#EEF1F4",
+            text_color=self.color_texto,
+            hover_color="#E1E6EB",
+            width=110,
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            controles_carrito,
+            text="-1 unidad",
             command=self.pos_restar_unidad,
             fg_color="#EEF1F4",
             text_color=self.color_texto,
             hover_color="#E1E6EB",
+            width=110,
         ).pack(side="left", padx=(0, 8))
         ctk.CTkButton(
             controles_carrito,
@@ -260,15 +267,15 @@ class AplicacionGUI:
         tarjeta.grid_propagate(False)
         ctk.CTkLabel(
             tarjeta,
-            text="Imagen del producto",
+            text="Referencia visual IA",
             font=("Segoe UI", 13, "bold"),
             text_color=self.color_texto,
         ).pack(pady=(14, 8))
-        image_label = ctk.CTkLabel(tarjeta, text="📦", font=("Segoe UI Emoji", 64))
+        image_label = ctk.CTkLabel(tarjeta, text="")
         image_label.pack(expand=True, padx=10, pady=5)
         status_label = ctk.CTkLabel(
             tarjeta,
-            text="Escanee un producto para ver su imagen",
+            text="Seleccione un producto para ver su imagen IA",
             font=("Segoe UI", 10),
             text_color=self.color_secundario,
             wraplength=190,
@@ -287,49 +294,52 @@ class AplicacionGUI:
             categoria = str(valores[4]) if len(valores) > 4 else "Otros"
             self._solicitar_imagen_producto(str(valores[0]), str(valores[1]), categoria)
 
-    def _solicitar_imagen_producto(self, codigo_barra, nombre, categoria="Otros"):
+    def _pos_seleccionado(self, event=None):
+        if event is not None and event.widget is not self.tree_pos:
+            return
+        seleccion = self.tree_pos.selection()
+        if not seleccion:
+            return
+        valores = self.tree_pos.item(seleccion[0], "values")
+        if valores:
+            codigo = str(valores[0])
+            nombre = str(valores[1])
+            item = next((p for p in self.carrito if str(p.get("codigo_barra")) == codigo), None)
+            categoria = item.get("categoria", "Otros") if item else "Otros"
+            self._solicitar_imagen_producto(codigo, nombre, categoria)
+
+    def _solicitar_imagen_producto(self, codigo_barra, nombre, categoria="Otros", forzar_ia=False):
         self._image_request_id += 1
         request_id = self._image_request_id
-        icono = self._fallback_images.get(categoria, "📦")
-        for image_label, status_label in self._image_views:
-            image_label.configure(image=None, text=icono, font=("Segoe UI Emoji", 64))
-            status_label.configure(text=f"Buscando imagen de {nombre}…")
-        self._product_image = None
-        future = self._image_executor.submit(obtener_imagen_producto, codigo_barra, nombre)
+        try:
+            ruta = generar_imagen_ia_producto(
+                codigo_barra,
+                nombre,
+                categoria=categoria,
+                forzar=forzar_ia,
+            )
+        except Exception:
+            ruta = None
+        self._mostrar_imagen_producto(request_id, ruta, nombre)
 
-        def completar(resultado):
-            try:
-                ruta = resultado.result()
-            except Exception:
-                ruta = None
-            try:
-                self.root.after(0, self._mostrar_imagen_producto, request_id, ruta, nombre, icono)
-            except (RuntimeError, tk.TclError):
-                pass
-
-        future.add_done_callback(completar)
-
-    def _mostrar_imagen_producto(self, request_id, ruta, nombre, icono):
+    def _mostrar_imagen_producto(self, request_id, ruta, nombre):
         if request_id != self._image_request_id or not self.root.winfo_exists():
             return
         if ruta:
             try:
                 with Image.open(Path(ruta)) as imagen:
                     imagen_cargada = imagen.convert("RGB")
-                self._product_image = ctk.CTkImage(
+                nueva_imagen = ctk.CTkImage(
                     light_image=imagen_cargada,
                     dark_image=imagen_cargada,
                     size=(190, 190),
                 )
                 for image_label, status_label in self._image_views:
-                    image_label.configure(image=self._product_image, text="")
-                    status_label.configure(text=f"{nombre} · Open Food Facts")
-                return
+                    image_label.configure(image=nueva_imagen, text="")
+                    status_label.configure(text=f"✨ Imagen IA · {nombre}")
+                self._product_image = nueva_imagen
             except (OSError, ValueError):
                 pass
-        for image_label, status_label in self._image_views:
-            image_label.configure(image=None, text=icono, font=("Segoe UI Emoji", 64))
-            status_label.configure(text=f"Sin foto disponible · {nombre}")
 
     def _pos_actualizar_sugerencias(self, event):
         if event.keysym in {"Return", "Escape", "Up", "Down", "Left", "Right", "Tab"}:
@@ -363,6 +373,13 @@ class AplicacionGUI:
         self._pos_productos_sugeridos.clear()
         self.pos_codigo.configure(values=())
 
+    def _recalcular_total_carrito(self):
+        self.total_venta = sum(
+            (Decimal(str(item["subtotal"])) for item in self.carrito),
+            Decimal("0"),
+        )
+        self.lbl_total.configure(text=f"TOTAL: {_formatear_precio_clp(self.total_venta)}")
+
     def pos_agregar_item(self):
         entrada_producto = self.pos_codigo.get().strip()
         codigo = self._pos_productos_sugeridos.get(entrada_producto, entrada_producto)
@@ -384,6 +401,7 @@ class AplicacionGUI:
             messagebox.showwarning("Cantidad inválida", "La cantidad debe ser mayor a cero.")
             return
         self._solicitar_imagen_producto(codigo, prod["nombre"], prod["categoria"])
+        precio_unitario = Decimal(str(prod['precio_venta']))
 
         for item in self.carrito:
             if item['codigo_barra'] == codigo:
@@ -391,26 +409,27 @@ class AplicacionGUI:
                 if nueva_cantidad > prod['stock_actual']:
                     messagebox.showwarning("Stock", f"Stock insuficiente. Disponible: {prod['stock_actual']}")
                     return
-                subtotal_nuevo = prod['precio_venta'] * nueva_cantidad
-                self.total_venta = self.total_venta - item['subtotal'] + subtotal_nuevo
+                subtotal_nuevo = precio_unitario * nueva_cantidad
                 item['cantidad'] = nueva_cantidad
-                item['subtotal'] = subtotal_nuevo
+                item['precio_unitario'] = float(precio_unitario)
+                item['subtotal'] = float(subtotal_nuevo)
+                item['categoria'] = prod['categoria']
 
                 for child in self.tree_pos.get_children():
                     values = self.tree_pos.item(child, 'values')
-                    if values and values[0] == codigo:
+                    if values and str(values[0]) == codigo:
                         self.tree_pos.item(
                             child,
                             values=(
                                 codigo,
                                 prod['nombre'],
                                 nueva_cantidad,
-                                _formatear_precio_clp(prod['precio_venta']),
+                                _formatear_precio_clp(precio_unitario),
                                 _formatear_precio_clp(subtotal_nuevo),
                             ),
                         )
                         break
-                self.lbl_total.configure(text=f"TOTAL: {_formatear_precio_clp(self.total_venta)}")
+                self._recalcular_total_carrito()
                 self._pos_limpiar_producto()
                 return
 
@@ -418,24 +437,26 @@ class AplicacionGUI:
             messagebox.showwarning("Stock", f"Stock insuficiente. Disponible: {prod['stock_actual']}")
             return
 
-        subtotal = prod['precio_venta'] * cant
+        subtotal = precio_unitario * cant
         self.carrito.append({
-            'codigo_barra': codigo, 'nombre': prod['nombre'],
-            'cantidad': cant, 'precio_unitario': prod['precio_venta'],
-            'subtotal': subtotal
+            'codigo_barra': codigo,
+            'nombre': prod['nombre'],
+            'cantidad': cant,
+            'precio_unitario': float(precio_unitario),
+            'subtotal': float(subtotal),
+            'categoria': prod['categoria'],
         })
-        self.total_venta += subtotal
         self._insertar_fila(
             self.tree_pos,
             (
                 codigo,
                 prod['nombre'],
                 cant,
-                _formatear_precio_clp(prod['precio_venta']),
+                _formatear_precio_clp(precio_unitario),
                 _formatear_precio_clp(subtotal),
             ),
         )
-        self.lbl_total.configure(text=f"TOTAL: {_formatear_precio_clp(self.total_venta)}")
+        self._recalcular_total_carrito()
         self._pos_limpiar_producto()
 
     def _pos_agregar_al_presionar_enter(self, event):
@@ -445,7 +466,7 @@ class AplicacionGUI:
 
     def pos_limpiar(self):
         self.carrito.clear()
-        self.total_venta = 0.0
+        self.total_venta = Decimal("0")
         for item in self.tree_pos.get_children():
             self.tree_pos.delete(item)
         self.lbl_total.configure(text="TOTAL: $0 CLP")
@@ -474,6 +495,35 @@ class AplicacionGUI:
             return None, None
         return seleccion[0], item
 
+    def pos_sumar_unidad(self):
+        fila, item = self._pos_item_seleccionado()
+        if item is None:
+            return
+        prod = self.prods.buscar_producto(item["codigo_barra"])
+        if not prod:
+            messagebox.showwarning("Producto no disponible", "El producto ya no se encuentra activo.")
+            return
+        nueva_cantidad = item["cantidad"] + 1
+        if nueva_cantidad > prod["stock_actual"]:
+            messagebox.showwarning("Stock", f"Stock insuficiente. Disponible: {prod['stock_actual']}")
+            return
+        precio_unitario = Decimal(str(prod["precio_venta"]))
+        subtotal = precio_unitario * nueva_cantidad
+        item["cantidad"] = nueva_cantidad
+        item["precio_unitario"] = float(precio_unitario)
+        item["subtotal"] = float(subtotal)
+        self.tree_pos.item(
+            fila,
+            values=(
+                item["codigo_barra"],
+                item["nombre"],
+                item["cantidad"],
+                _formatear_precio_clp(precio_unitario),
+                _formatear_precio_clp(subtotal),
+            ),
+        )
+        self._recalcular_total_carrito()
+
     def pos_restar_unidad(self):
         fila, item = self._pos_item_seleccionado()
         if item is None:
@@ -486,19 +536,20 @@ class AplicacionGUI:
             return
 
         item["cantidad"] -= 1
-        item["subtotal"] = item["precio_unitario"] * item["cantidad"]
-        self.total_venta -= item["precio_unitario"]
+        precio_unitario = Decimal(str(item["precio_unitario"]))
+        subtotal = precio_unitario * item["cantidad"]
+        item["subtotal"] = float(subtotal)
         self.tree_pos.item(
             fila,
             values=(
                 item["codigo_barra"],
                 item["nombre"],
                 item["cantidad"],
-                _formatear_precio_clp(item["precio_unitario"]),
-                _formatear_precio_clp(item["subtotal"]),
+                _formatear_precio_clp(precio_unitario),
+                _formatear_precio_clp(subtotal),
             ),
         )
-        self.lbl_total.configure(text=f"TOTAL: {_formatear_precio_clp(self.total_venta)}")
+        self._recalcular_total_carrito()
 
     def pos_eliminar_producto(self):
         fila, item = self._pos_item_seleccionado()
@@ -506,28 +557,468 @@ class AplicacionGUI:
             return
 
         self.carrito.remove(item)
-        self.total_venta -= item["subtotal"]
         self.tree_pos.delete(fila)
-        self.lbl_total.configure(text=f"TOTAL: {_formatear_precio_clp(self.total_venta)}")
+        self._recalcular_total_carrito()
 
     def pos_finalizar(self):
         if not self.carrito:
             messagebox.showwarning("Carrito vacío", "Agregue productos antes de finalizar.")
             return
-        exito, res = self.ventas.procesar_venta_db(self.carrito, self.total_venta, self.pos_metodo.get())
-        if exito:
-            total_pagado = self.total_venta
+        self._abrir_modulo_previo_venta()
+
+    def _abrir_modulo_previo_venta(self):
+        ventana = ctk.CTkToplevel(self.root)
+        ventana.title("Módulo Previo a la Venta · Confirmación y Emisión de Boleta")
+        ventana.geometry("760x660")
+        ventana.minsize(700, 600)
+        ventana.configure(fg_color=self.color_fondo)
+        ventana.transient(self.root)
+        ventana.grab_set()
+
+        neto, iva, total_int = calcular_desglose_iva(self.total_venta)
+        total_unidades = sum(int(item["cantidad"]) for item in self.carrito)
+
+        encabezado = ctk.CTkFrame(ventana, fg_color=self.color_superficie, corner_radius=14)
+        encabezado.pack(fill="x", padx=16, pady=(14, 8))
+        ctk.CTkLabel(
+            encabezado,
+            text="Confirmación Previa de Venta",
+            font=("Segoe UI", 18, "bold"),
+            text_color=self.color_navy,
+        ).pack(anchor="w", padx=16, pady=(12, 2))
+        ctk.CTkLabel(
+            encabezado,
+            text="Revise el detalle de productos, impuestos y datos de pago antes de registrar la venta y emitir la boleta.",
+            font=("Segoe UI", 12),
+            text_color=self.color_secundario,
+        ).pack(anchor="w", padx=16, pady=(0, 12))
+
+        panel_items = ctk.CTkFrame(ventana, fg_color=self.color_superficie, corner_radius=14)
+        panel_items.pack(fill="both", expand=True, padx=16, pady=6)
+        ctk.CTkLabel(
+            panel_items,
+            text=f"Productos a facturar ({total_unidades} unidades)",
+            font=("Segoe UI", 14, "bold"),
+            text_color=self.color_texto,
+        ).pack(anchor="w", padx=14, pady=(10, 6))
+
+        cols = ("Código", "Producto", "Cant.", "P. Unitario", "Subtotal")
+        tree_previo = ttk.Treeview(panel_items, columns=cols, show="headings", height=7)
+        self._configurar_tabla(tree_previo)
+        for col in cols:
+            tree_previo.heading(col, text=col)
+            ancho_col = 220 if col == "Producto" else 110
+            tree_previo.column(col, width=ancho_col, anchor="center")
+        tree_previo.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+
+        for item in self.carrito:
+            self._insertar_fila(
+                tree_previo,
+                (
+                    item["codigo_barra"],
+                    item["nombre"],
+                    item["cantidad"],
+                    _formatear_precio_clp(item["precio_unitario"]),
+                    _formatear_precio_clp(item["subtotal"]),
+                ),
+            )
+
+        panel_datos = ctk.CTkFrame(ventana, fg_color=self.color_superficie, corner_radius=14)
+        panel_datos.pack(fill="x", padx=16, pady=6)
+        panel_datos.grid_columnconfigure(1, weight=1)
+        panel_datos.grid_columnconfigure(3, weight=1)
+
+        ctk.CTkLabel(panel_datos, text="Método de pago", text_color=self.color_secundario).grid(
+            row=0, column=0, sticky="e", padx=10, pady=(12, 6)
+        )
+        combo_metodo = ctk.CTkComboBox(
+            panel_datos,
+            values=["EFECTIVO", "TARJETA", "TRANSFERENCIA"],
+            state="readonly",
+            width=180,
+        )
+        combo_metodo.set(self.pos_metodo.get())
+        combo_metodo.grid(row=0, column=1, sticky="w", padx=6, pady=(12, 6))
+
+        ctk.CTkLabel(panel_datos, text="Cliente / RUT (opcional)", text_color=self.color_secundario).grid(
+            row=0, column=2, sticky="e", padx=10, pady=(12, 6)
+        )
+        entry_cliente = ctk.CTkEntry(panel_datos, width=210, placeholder_text="Ej: 12.345.678-9 o Consumidor Final")
+        entry_cliente.grid(row=0, column=3, sticky="w", padx=6, pady=(12, 6))
+
+        ctk.CTkLabel(panel_datos, text="Monto recibido (CLP)", text_color=self.color_secundario).grid(
+            row=1, column=0, sticky="e", padx=10, pady=(6, 12)
+        )
+        entry_recibido = ctk.CTkEntry(panel_datos, width=180, placeholder_text=f"Ej: {total_int}")
+        entry_recibido.insert(0, f"{total_int:,}".replace(",", "."))
+        entry_recibido.grid(row=1, column=1, sticky="w", padx=6, pady=(6, 12))
+
+        ctk.CTkLabel(panel_datos, text="Vuelto a entregar", text_color=self.color_secundario).grid(
+            row=1, column=2, sticky="e", padx=10, pady=(6, 12)
+        )
+        lbl_vuelto = ctk.CTkLabel(
+            panel_datos,
+            text="$0 CLP",
+            font=("Segoe UI", 14, "bold"),
+            text_color=self.color_verde,
+        )
+        lbl_vuelto.grid(row=1, column=3, sticky="w", padx=6, pady=(6, 12))
+
+        def actualizar_vuelto(*_):
+            if combo_metodo.get() != "EFECTIVO":
+                lbl_vuelto.configure(text="No aplica", text_color=self.color_secundario)
+                return
+            texto = entry_recibido.get().strip()
+            if not texto:
+                lbl_vuelto.configure(text="$0 CLP", text_color=self.color_secundario)
+                return
+            try:
+                recibido = _parsear_precio_clp(texto)
+                diferencia = recibido - total_int
+                if diferencia < 0:
+                    lbl_vuelto.configure(
+                        text=f"Faltan {_formatear_precio_clp(abs(diferencia))}",
+                        text_color=self.color_rojo,
+                    )
+                else:
+                    lbl_vuelto.configure(
+                        text=_formatear_precio_clp(diferencia),
+                        text_color=self.color_verde,
+                    )
+            except ValueError:
+                lbl_vuelto.configure(text="Monto inválido", text_color=self.color_rojo)
+
+        def cambio_metodo(metodo_sel):
+            self.pos_metodo.set(metodo_sel)
+            if metodo_sel == "EFECTIVO":
+                entry_recibido.configure(state="normal")
+            else:
+                entry_recibido.configure(state="disabled")
+            actualizar_vuelto()
+
+        combo_metodo.configure(command=cambio_metodo)
+        entry_recibido.bind("<KeyRelease>", actualizar_vuelto)
+        cambio_metodo(combo_metodo.get())
+
+        panel_resumen = ctk.CTkFrame(ventana, fg_color=self.color_superficie, corner_radius=14)
+        panel_resumen.pack(fill="x", padx=16, pady=6)
+        ctk.CTkLabel(
+            panel_resumen,
+            text=f"Neto: {_formatear_precio_clp(neto)}   ·   IVA (19%): {_formatear_precio_clp(iva)}",
+            font=("Segoe UI", 13),
+            text_color=self.color_secundario,
+        ).pack(side="left", padx=16, pady=12)
+        ctk.CTkLabel(
+            panel_resumen,
+            text=f"TOTAL A PAGAR: {_formatear_precio_clp(total_int)}",
+            font=("Segoe UI", 18, "bold"),
+            text_color=self.color_navy,
+        ).pack(side="right", padx=16, pady=12)
+
+        panel_acciones = ctk.CTkFrame(ventana, fg_color="transparent")
+        panel_acciones.pack(fill="x", padx=16, pady=(6, 14))
+
+        def confirmar_y_registrar():
+            metodo_pago = combo_metodo.get()
+            cliente_str = entry_cliente.get().strip()
+            monto_recibido = None
+            vuelto = None
+            if metodo_pago == "EFECTIVO":
+                texto_recibido = entry_recibido.get().strip()
+                if texto_recibido:
+                    try:
+                        monto_recibido = _parsear_precio_clp(texto_recibido)
+                    except ValueError as err:
+                        messagebox.showerror("Monto recibido inválido", str(err), parent=ventana)
+                        return
+                    if monto_recibido < total_int:
+                        messagebox.showwarning(
+                            "Monto insuficiente",
+                            f"El monto recibido ({_formatear_precio_clp(monto_recibido)}) es menor al total a pagar ({_formatear_precio_clp(total_int)}).",
+                            parent=ventana,
+                        )
+                        return
+                    vuelto = monto_recibido - total_int
+
+            carrito_snapshot = [dict(item) for item in self.carrito]
+            total_snapshot = self.total_venta
+            exito, res = self.ventas.procesar_venta_db(carrito_snapshot, total_snapshot, metodo_pago)
+            if not exito:
+                messagebox.showerror("Error en Venta", str(res), parent=ventana)
+                return
+
+            fecha_emision = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
             self.pos_limpiar()
             self.pos_cantidad.delete(0, "end")
             self.pos_cantidad.insert(0, "1")
             self.cargar_tabla_productos()
-            messagebox.showinfo(
-                "Venta Exitosa",
-                f"Ticket #{res} registrado.\nTotal pagado: {_formatear_precio_clp(total_pagado)}",
+            self.cargar_movimientos_stock()
+            self._actualizar_resumen_reportes()
+            if self.reporte_activo == "ventas":
+                self.gui_mostrar_reporte("ventas", actualizar_resumen=False)
+            ventana.destroy()
+            self._mostrar_ventana_boleta(
+                id_venta=res,
+                items=carrito_snapshot,
+                total=total_snapshot,
+                metodo_pago=metodo_pago,
+                fecha_hora=fecha_emision,
+                cliente=cliente_str,
+                monto_recibido=monto_recibido,
+                vuelto=vuelto,
             )
             self.pos_codigo.focus_set()
-        else:
-            messagebox.showerror("Error en Venta", res)
+
+        ctk.CTkButton(
+            panel_acciones,
+            text="Volver al carrito",
+            fg_color="#EEF1F4",
+            hover_color="#E1E6EB",
+            text_color=self.color_texto,
+            height=40,
+            command=ventana.destroy,
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            panel_acciones,
+            text="Confirmar compra y generar boleta",
+            fg_color=self.color_verde,
+            hover_color="#0F7A56",
+            text_color="#FFFFFF",
+            height=40,
+            command=confirmar_y_registrar,
+        ).pack(side="right")
+
+    def _mostrar_ventana_boleta(
+        self,
+        id_venta,
+        items,
+        total,
+        metodo_pago,
+        fecha_hora=None,
+        cliente=None,
+        monto_recibido=None,
+        vuelto=None,
+    ):
+        ventana = ctk.CTkToplevel(self.root)
+        folio_str = f"#{id_venta:06d}" if isinstance(id_venta, int) else f"#{id_venta}"
+        ventana.title(f"Detalle de Boleta {folio_str}")
+        ventana.geometry("680x660")
+        ventana.minsize(620, 560)
+        ventana.configure(fg_color=self.color_fondo)
+        ventana.transient(self.root)
+        ventana.grab_set()
+
+        fecha_str = fecha_hora or datetime.now().strftime("%d/%m/%Y %H:%M:%S")
+        boleta_texto = generar_texto_boleta(
+            id_venta=id_venta,
+            carrito=items,
+            total=total,
+            metodo_pago=metodo_pago,
+            fecha_hora=fecha_str,
+            cliente=cliente,
+            monto_recibido=monto_recibido,
+            vuelto=vuelto,
+        )
+
+        encabezado = ctk.CTkFrame(ventana, fg_color=self.color_superficie, corner_radius=14)
+        encabezado.pack(fill="x", padx=16, pady=(14, 8))
+        ctk.CTkLabel(
+            encabezado,
+            text=f"🧾 Boleta Electrónica {folio_str}",
+            font=("Segoe UI", 18, "bold"),
+            text_color=self.color_navy,
+        ).pack(anchor="w", padx=16, pady=(12, 2))
+        subtitulo = f"Fecha: {fecha_str}   ·   Método de Pago: {metodo_pago}   ·   Total: {_formatear_precio_clp(total)}"
+        if cliente:
+            subtitulo += f"   ·   Cliente: {cliente}"
+        ctk.CTkLabel(
+            encabezado,
+            text=subtitulo,
+            font=("Segoe UI", 12),
+            text_color=self.color_secundario,
+        ).pack(anchor="w", padx=16, pady=(0, 12))
+
+        cuerpo = ctk.CTkFrame(ventana, fg_color=self.color_superficie, corner_radius=14)
+        cuerpo.pack(fill="both", expand=True, padx=16, pady=6)
+        ctk.CTkLabel(
+            cuerpo,
+            text="Vista previa de boleta para impresión",
+            font=("Segoe UI", 13, "bold"),
+            text_color=self.color_texto,
+        ).pack(anchor="w", padx=14, pady=(10, 4))
+
+        visor = ctk.CTkTextbox(
+            cuerpo,
+            font=("Consolas", 12),
+            fg_color="#F8FAFC",
+            text_color=self.color_navy,
+            corner_radius=10,
+        )
+        visor.pack(fill="both", expand=True, padx=12, pady=(0, 12))
+        visor.insert("1.0", boleta_texto)
+        visor.configure(state="disabled")
+
+        acciones = ctk.CTkFrame(ventana, fg_color="transparent")
+        acciones.pack(fill="x", padx=16, pady=(6, 14))
+
+        def imprimir():
+            self._imprimir_boleta_html(
+                id_venta=id_venta,
+                items=items,
+                total=total,
+                metodo_pago=metodo_pago,
+                fecha_hora=fecha_str,
+                cliente=cliente,
+                monto_recibido=monto_recibido,
+                vuelto=vuelto,
+                parent=ventana,
+            )
+
+        def guardar():
+            self._guardar_boleta_archivo(
+                id_venta=id_venta,
+                boleta_texto=boleta_texto,
+                items=items,
+                total=total,
+                metodo_pago=metodo_pago,
+                fecha_hora=fecha_str,
+                cliente=cliente,
+                monto_recibido=monto_recibido,
+                vuelto=vuelto,
+                parent=ventana,
+            )
+
+        def copiar():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(boleta_texto)
+            messagebox.showinfo("Copiado", "El detalle de la boleta se copió al portapapeles.", parent=ventana)
+
+        ctk.CTkButton(
+            acciones,
+            text="🖨️ Imprimir Boleta",
+            fg_color=self.color_primario,
+            hover_color=self.color_hover_primario,
+            text_color=self.color_navy,
+            height=40,
+            command=imprimir,
+        ).pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            acciones,
+            text="💾 Guardar Boleta",
+            fg_color="#EEF1F4",
+            hover_color="#E1E6EB",
+            text_color=self.color_navy,
+            height=40,
+            command=guardar,
+        ).pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            acciones,
+            text="📋 Copiar texto",
+            fg_color="#EEF1F4",
+            hover_color="#E1E6EB",
+            text_color=self.color_texto,
+            height=40,
+            command=copiar,
+        ).pack(side="left")
+
+        ctk.CTkButton(
+            acciones,
+            text="Cerrar",
+            fg_color=self.color_navy,
+            hover_color="#244664",
+            text_color="#FFFFFF",
+            height=40,
+            command=ventana.destroy,
+        ).pack(side="right")
+
+    def _imprimir_boleta_html(
+        self,
+        id_venta,
+        items,
+        total,
+        metodo_pago,
+        fecha_hora=None,
+        cliente=None,
+        monto_recibido=None,
+        vuelto=None,
+        parent=None,
+    ):
+        try:
+            html_content = generar_html_boleta(
+                id_venta=id_venta,
+                carrito=items,
+                total=total,
+                metodo_pago=metodo_pago,
+                fecha_hora=fecha_hora,
+                cliente=cliente,
+                monto_recibido=monto_recibido,
+                vuelto=vuelto,
+                auto_print=True,
+            )
+            carpeta_temp = Path(tempfile.gettempdir()) / "InacapSupermercado_Boletas"
+            carpeta_temp.mkdir(parents=True, exist_ok=True)
+            archivo_html = carpeta_temp / f"boleta_{id_venta}.html"
+            archivo_html.write_text(html_content, encoding="utf-8")
+            webbrowser.open(archivo_html.as_uri())
+        except OSError as error:
+            messagebox.showerror(
+                "Error de impresión",
+                f"No se pudo preparar la boleta para imprimir:\n{error}",
+                parent=parent or self.root,
+            )
+
+    def _guardar_boleta_archivo(
+        self,
+        id_venta,
+        boleta_texto,
+        items,
+        total,
+        metodo_pago,
+        fecha_hora=None,
+        cliente=None,
+        monto_recibido=None,
+        vuelto=None,
+        parent=None,
+    ):
+        ruta = filedialog.asksaveasfilename(
+            parent=parent or self.root,
+            defaultextension=".html",
+            filetypes=[("Boleta HTML imprimible", "*.html"), ("Boleta de texto", "*.txt")],
+            initialfile=f"boleta_{id_venta}.html",
+            title="Guardar Boleta",
+        )
+        if not ruta:
+            return
+        try:
+            if ruta.lower().endswith(".html"):
+                contenido = generar_html_boleta(
+                    id_venta=id_venta,
+                    carrito=items,
+                    total=total,
+                    metodo_pago=metodo_pago,
+                    fecha_hora=fecha_hora,
+                    cliente=cliente,
+                    monto_recibido=monto_recibido,
+                    vuelto=vuelto,
+                    auto_print=False,
+                )
+            else:
+                contenido = boleta_texto
+            Path(ruta).write_text(contenido, encoding="utf-8")
+            messagebox.showinfo(
+                "Boleta guardada",
+                f"La boleta se guardó correctamente en:\n{ruta}",
+                parent=parent or self.root,
+            )
+        except OSError as error:
+            messagebox.showerror(
+                "Error al guardar",
+                f"No se pudo guardar el archivo de la boleta:\n{error}",
+                parent=parent or self.root,
+            )
 
     # ==========================================
     # PESTAÑA 2: PRODUCTOS
@@ -584,14 +1075,46 @@ class AplicacionGUI:
 
         frame_btns = ctk.CTkFrame(self.tab_prods, fg_color="transparent")
         frame_btns.pack(fill='x', padx=12, pady=4)
-        ctk.CTkButton(frame_btns, text="Guardar producto", command=self.gui_agregar_prod, fg_color=self.color_verde).pack(side='left', padx=5)
+        ctk.CTkButton(frame_btns, text="Guardar nuevo", command=self.gui_agregar_prod, fg_color=self.color_verde).pack(side='left', padx=5)
+        ctk.CTkButton(
+            frame_btns,
+            text="Cargar seleccionado",
+            command=self.gui_cargar_prod_en_formulario,
+            fg_color="#EEF1F4",
+            text_color=self.color_texto,
+            hover_color="#E1E6EB",
+        ).pack(side='left', padx=5)
+        ctk.CTkButton(
+            frame_btns,
+            text="Actualizar producto",
+            command=self.gui_actualizar_prod,
+            fg_color=self.color_primario,
+            hover_color=self.color_hover_primario,
+            text_color=self.color_navy,
+        ).pack(side='left', padx=5)
+        ctk.CTkButton(
+            frame_btns,
+            text="Limpiar formulario",
+            command=self.gui_limpiar_form_prod,
+            fg_color="#EEF1F4",
+            text_color=self.color_texto,
+            hover_color="#E1E6EB",
+        ).pack(side='left', padx=5)
         ctk.CTkButton(frame_btns, text="Eliminar seleccionado", command=self.gui_eliminar_prod, fg_color=self.color_rojo, hover_color="#A93226").pack(side='left', padx=5)
+        ctk.CTkButton(
+            frame_btns,
+            text="✨ Regenerar Imagen IA",
+            command=self.gui_regenerar_imagen_ia,
+            fg_color=self.color_navy,
+            hover_color="#244664",
+            text_color="#FFFFFF",
+        ).pack(side='left', padx=5)
         ctk.CTkButton(frame_btns, text="Refrescar lista", command=self.cargar_tabla_productos, fg_color="#EEF1F4", text_color=self.color_texto, hover_color="#E1E6EB").pack(side='left', padx=5)
 
         cols = ("Código", "Nombre", "Precio Venta", "Stock", "Categoría")
         panel_lista = ctk.CTkFrame(self.tab_prods, fg_color=self.color_superficie, corner_radius=14)
         panel_lista.pack(fill='both', expand=True, padx=14, pady=(4, 12))
-        ctk.CTkLabel(panel_lista, text="Catálogo", font=("Segoe UI", 16, "bold"), text_color=self.color_texto).pack(anchor="w", padx=14, pady=(10, 4))
+        ctk.CTkLabel(panel_lista, text="Catálogo (doble clic para cargar en el formulario)", font=("Segoe UI", 16, "bold"), text_color=self.color_texto).pack(anchor="w", padx=14, pady=(10, 4))
         contenido_catalogo = ctk.CTkFrame(panel_lista, fg_color="transparent")
         contenido_catalogo.pack(fill="both", expand=True, padx=12, pady=(0, 12))
         self.tree_prods = ttk.Treeview(contenido_catalogo, columns=cols, show='headings', height=10)
@@ -602,6 +1125,7 @@ class AplicacionGUI:
         self.tree_prods.pack(side="left", fill='both', expand=True, padx=(0, 10))
         self._crear_vista_imagen(contenido_catalogo)
         self.tree_prods.bind("<<TreeviewSelect>>", self._producto_seleccionado)
+        self.tree_prods.bind("<Double-1>", lambda _e: self.gui_cargar_prod_en_formulario())
         self.cargar_tabla_productos()
 
     def cargar_tabla_productos(self, termino=""):
@@ -613,10 +1137,17 @@ class AplicacionGUI:
             else self.prods.obtener_productos_db()
         )
         for r in productos:
+            bajo_stock = len(r) > 5 and r[3] is not None and r[5] is not None and int(r[3]) <= int(r[5])
+            etiqueta = "stock_bajo" if bajo_stock else None
             self._insertar_fila(
                 self.tree_prods,
                 (r[0], r[1], _formatear_precio_clp(r[2]), r[3], r[4]),
+                etiqueta=etiqueta,
             )
+        filas = self.tree_prods.get_children()
+        if filas and self._product_image is None:
+            self.tree_prods.selection_set(filas[0])
+            self._producto_seleccionado()
 
     def limpiar_busqueda_productos(self):
         self.prod_busqueda.delete(0, 'end')
@@ -632,24 +1163,58 @@ class AplicacionGUI:
             self.cargar_tabla_productos(self.prod_busqueda.get())
             return "break"
 
+    def gui_limpiar_form_prod(self):
+        for campo, entry in self.entradas_prod.items():
+            if campo == "Categoría":
+                entry.set(CATEGORIAS_PRODUCTO[0])
+            else:
+                entry.configure(state="normal")
+                entry.delete(0, 'end')
+
+    def gui_cargar_prod_en_formulario(self):
+        sel = self.tree_prods.selection()
+        if not sel:
+            messagebox.showwarning("Selección", "Seleccione un producto de la tabla para editar.")
+            return
+        codigo = str(self.tree_prods.item(sel[0])['values'][0])
+        prod = self.prods.buscar_producto(codigo)
+        if not prod:
+            messagebox.showwarning("No encontrado", "No se pudo cargar la información del producto.")
+            return
+        self.gui_limpiar_form_prod()
+        e = self.entradas_prod
+        e["Código"].insert(0, prod["codigo_barra"])
+        e["Nombre"].insert(0, prod["nombre"])
+        e["Descripción"].insert(0, prod["descripcion"])
+        e["P. Compra"].insert(0, f"{int(round(prod['precio_compra'])):,}".replace(",", "."))
+        e["P. Venta"].insert(0, f"{int(round(prod['precio_venta'])):,}".replace(",", "."))
+        e["Stock Inicial"].insert(0, str(prod["stock_actual"]))
+        e["Stock Inicial"].configure(state="disabled")
+        e["Stock Mín"].insert(0, str(prod["stock_minimo"]))
+        if prod["categoria"] in CATEGORIAS_PRODUCTO:
+            e["Categoría"].set(prod["categoria"])
+
     def gui_agregar_prod(self):
         try:
             e = self.entradas_prod
+            e["Stock Inicial"].configure(state="normal")
+            codigo = e["Código"].get().strip()
+            nombre = e["Nombre"].get().strip()
+            descripcion = e["Descripción"].get().strip()
+            categoria = e["Categoría"].get().strip()
             exito, msg = self.prods.crear_producto_db(
-                e["Código"].get().strip(), e["Nombre"].get().strip(), e["Descripción"].get().strip(),
+                codigo, nombre, descripcion,
                 _parsear_precio_clp(e["P. Compra"].get()),
                 _parsear_precio_clp(e["P. Venta"].get()),
-                int(e["Stock Inicial"].get()), int(e["Stock Mín"].get()), e["Categoría"].get().strip()
+                int(e["Stock Inicial"].get()), int(e["Stock Mín"].get()), categoria
             )
             if exito:
+                self._solicitar_imagen_producto(codigo, nombre, categoria, forzar_ia=True)
                 messagebox.showinfo("Éxito", msg)
-                for campo, entry in e.items():
-                    if campo == "Categoría":
-                        entry.set(CATEGORIAS_PRODUCTO[0])
-                    else:
-                        entry.delete(0, 'end')
+                self.gui_limpiar_form_prod()
                 self.cargar_tabla_productos()
                 self.cargar_movimientos_stock()
+                self._actualizar_resumen_reportes()
             else:
                 messagebox.showerror("Error", msg)
         except ValueError:
@@ -657,6 +1222,52 @@ class AplicacionGUI:
                 "Error",
                 "Ingrese precios CLP válidos (ej: 1.900, sin decimales) y stocks enteros.",
             )
+
+    def gui_actualizar_prod(self):
+        try:
+            e = self.entradas_prod
+            codigo = e["Código"].get().strip()
+            if not codigo:
+                messagebox.showwarning("Código requerido", "Cargue o ingrese el código del producto a actualizar.")
+                return
+            nombre = e["Nombre"].get().strip()
+            descripcion = e["Descripción"].get().strip()
+            categoria = e["Categoría"].get().strip()
+            exito, msg = self.prods.actualizar_producto_db(
+                codigo,
+                nombre,
+                descripcion,
+                _parsear_precio_clp(e["P. Compra"].get()),
+                _parsear_precio_clp(e["P. Venta"].get()),
+                stock_minimo=int(e["Stock Mín"].get()),
+                categoria=categoria,
+            )
+            if exito:
+                self._solicitar_imagen_producto(codigo, nombre, categoria, forzar_ia=True)
+                messagebox.showinfo("Éxito", msg)
+                self.gui_limpiar_form_prod()
+                self.cargar_tabla_productos()
+                self._actualizar_resumen_reportes()
+            else:
+                messagebox.showerror("Error", msg)
+        except ValueError:
+            messagebox.showerror(
+                "Error",
+                "Ingrese precios CLP válidos (ej: 1.900, sin decimales) y stock mínimo entero.",
+            )
+
+    def gui_regenerar_imagen_ia(self):
+        sel = self.tree_prods.selection()
+        if not sel:
+            messagebox.showwarning("Selección", "Seleccione un producto del catálogo para generar su imagen IA.")
+            return
+        valores = self.tree_prods.item(sel[0], "values")
+        if not valores:
+            return
+        codigo = str(valores[0])
+        nombre = str(valores[1])
+        categoria = str(valores[4]) if len(valores) > 4 else "Otros"
+        self._solicitar_imagen_producto(codigo, nombre, categoria, forzar_ia=True)
 
     def gui_eliminar_prod(self):
         sel = self.tree_prods.selection()
@@ -667,7 +1278,14 @@ class AplicacionGUI:
         if messagebox.askyesno("Confirmar", f"¿Dar de baja el producto {codigo}?"):
             exito, msg = self.prods.eliminar_producto_db(codigo)
             if exito:
+                self.carrito = [item for item in self.carrito if str(item["codigo_barra"]) != codigo]
+                for child in self.tree_pos.get_children():
+                    valores = self.tree_pos.item(child, "values")
+                    if valores and str(valores[0]) == codigo:
+                        self.tree_pos.delete(child)
+                self._recalcular_total_carrito()
                 self.cargar_tabla_productos()
+                self._actualizar_resumen_reportes()
             else:
                 messagebox.showerror("Error", msg)
 
@@ -678,26 +1296,50 @@ class AplicacionGUI:
         frame = ctk.CTkFrame(self.tab_inv, fg_color=self.color_superficie, corner_radius=14)
         frame.pack(padx=14, pady=(12, 8), fill='x')
         ctk.CTkLabel(frame, text="Registrar movimiento de stock", font=("Segoe UI", 16, "bold"), text_color=self.color_texto).grid(
-            row=0, column=0, columnspan=2, sticky="w", padx=14, pady=(12, 6)
+            row=0, column=0, columnspan=4, sticky="w", padx=14, pady=(12, 6)
         )
 
         ctk.CTkLabel(frame, text="Tipo de operación", text_color=self.color_secundario).grid(row=1, column=0, sticky='e', pady=5, padx=8)
-        self.inv_tipo = ctk.CTkComboBox(frame, values=["ENTRADA", "SALIDA", "MERMA"], state="readonly", width=250)
+        self.inv_tipo = ctk.CTkComboBox(
+            frame,
+            values=["ENTRADA", "SALIDA", "MERMA"],
+            state="readonly",
+            width=250,
+            command=self._inv_cambio_tipo,
+        )
         self.inv_tipo.set("ENTRADA")
         self.inv_tipo.grid(row=1, column=1, pady=5, padx=5, sticky='w')
 
-        ctk.CTkLabel(frame, text="Código o nombre exacto", text_color=self.color_secundario).grid(row=2, column=0, sticky='e', pady=5, padx=8)
-        self.inv_cod = ctk.CTkEntry(frame, width=250, placeholder_text="Escanee o escriba el nombre")
+        ctk.CTkLabel(frame, text="Motivo de merma", text_color=self.color_secundario).grid(row=1, column=2, sticky='e', pady=5, padx=8)
+        self.inv_motivo_merma = ctk.CTkComboBox(
+            frame,
+            values=list(MOTIVOS_MERMA),
+            state="disabled",
+            width=200,
+        )
+        self.inv_motivo_merma.set(MOTIVOS_MERMA[0])
+        self.inv_motivo_merma.grid(row=1, column=3, pady=5, padx=5, sticky='w')
+
+        ctk.CTkLabel(frame, text="Producto (código o nombre)", text_color=self.color_secundario).grid(row=2, column=0, sticky='e', pady=5, padx=8)
+        self._inv_productos_sugeridos = {}
+        self._inv_sugerencias_after = None
+        self.inv_cod = ttk.Combobox(
+            frame,
+            width=36,
+            font=("Segoe UI", 10),
+            postcommand=self._inv_cargar_sugerencias,
+        )
         self.inv_cod.grid(row=2, column=1, pady=5, padx=5, sticky='w')
         self.inv_cod.bind("<Return>", self._enfocar_cantidad)
+        self.inv_cod.bind("<KeyRelease>", self._inv_actualizar_sugerencias)
 
         ctk.CTkLabel(frame, text="Cantidad", text_color=self.color_secundario).grid(row=3, column=0, sticky='e', pady=5, padx=8)
         self.inv_cant = ctk.CTkEntry(frame, width=250)
         self.inv_cant.grid(row=3, column=1, pady=5, padx=5, sticky='w')
 
-        ctk.CTkLabel(frame, text="Motivo / observación", text_color=self.color_secundario).grid(row=4, column=0, sticky='e', pady=5, padx=8)
+        ctk.CTkLabel(frame, text="Observación / detalle", text_color=self.color_secundario).grid(row=4, column=0, sticky='e', pady=5, padx=8)
         self.inv_motivo = ctk.CTkEntry(frame, width=360, placeholder_text="Opcional")
-        self.inv_motivo.grid(row=4, column=1, pady=5, padx=5, sticky='w')
+        self.inv_motivo.grid(row=4, column=1, columnspan=3, pady=5, padx=5, sticky='w')
 
         ctk.CTkButton(
             frame,
@@ -723,6 +1365,36 @@ class AplicacionGUI:
         self.tree_movimientos.configure(xscrollcommand=scrollbar.set)
         self.cargar_movimientos_stock()
 
+    def _inv_cambio_tipo(self, tipo_seleccionado):
+        if tipo_seleccionado == "MERMA":
+            self.inv_motivo_merma.configure(state="readonly")
+        else:
+            self.inv_motivo_merma.configure(state="disabled")
+
+    def _inv_actualizar_sugerencias(self, event):
+        if event.keysym in {"Return", "Escape", "Up", "Down", "Left", "Right", "Tab"}:
+            return
+        if self._inv_sugerencias_after is not None:
+            self.root.after_cancel(self._inv_sugerencias_after)
+        self._inv_sugerencias_after = self.root.after(250, self._inv_cargar_sugerencias)
+
+    def _inv_cargar_sugerencias(self):
+        self._inv_sugerencias_after = None
+        termino = self.inv_cod.get().strip()
+        if termino in self._inv_productos_sugeridos:
+            return
+        if len(termino) < 2 or termino.isdigit():
+            self._inv_productos_sugeridos.clear()
+            self.inv_cod.configure(values=())
+            return
+
+        productos = self.prods.buscar_productos_db(termino)
+        self._inv_productos_sugeridos = {
+            f"{producto[1]} — {producto[0]}": str(producto[0])
+            for producto in productos[:20]
+        }
+        self.inv_cod.configure(values=tuple(self._inv_productos_sugeridos))
+
     def cargar_movimientos_stock(self, fecha_inicio=None, fecha_fin=None):
         try:
             datos = self.reps.obtener_movimientos_stock_db(fecha_inicio, fecha_fin)
@@ -743,8 +1415,9 @@ class AplicacionGUI:
 
     def gui_registrar_movimiento(self):
         tipo = self.inv_tipo.get()
-        cod = self.inv_cod.get().strip()
-        motivo = self.inv_motivo.get().strip() or "Registro GUI"
+        entrada_cod = self.inv_cod.get().strip()
+        cod = self._inv_productos_sugeridos.get(entrada_cod, entrada_cod)
+        observacion = self.inv_motivo.get().strip() or "Registro GUI"
         try:
             cant = int(self.inv_cant.get().strip())
         except ValueError:
@@ -759,25 +1432,29 @@ class AplicacionGUI:
         if not producto:
             messagebox.showwarning(
                 "Producto no encontrado",
-                "Ingrese un código de barras o el nombre exacto de un único producto.",
+                "Ingrese un código de barras, el nombre exacto o selecciónelo de las sugerencias.",
             )
             return
         cod = producto['codigo_barra']
 
         if tipo == "ENTRADA":
-            exito, msg = self.inv.registrar_entrada_db(cod, cant, motivo)
+            exito, msg = self.inv.registrar_entrada_db(cod, cant, observacion)
         elif tipo == "SALIDA":
-            exito, msg = self.inv.registrar_salida_db(cod, cant, motivo)
+            exito, msg = self.inv.registrar_salida_db(cod, cant, observacion)
         else:
-            exito, msg = self.inv.registrar_merma_db(cod, cant, motivo, motivo)
+            motivo_merma = self.inv_motivo_merma.get().strip() or MOTIVOS_MERMA[0]
+            exito, msg = self.inv.registrar_merma_db(cod, cant, motivo_merma, observacion)
 
         if exito:
             messagebox.showinfo("Éxito", msg)
             self.inv_cod.delete(0, 'end')
+            self._inv_productos_sugeridos.clear()
+            self.inv_cod.configure(values=())
             self.inv_cant.delete(0, 'end')
             self.inv_motivo.delete(0, 'end')
             self.cargar_tabla_productos()
             self.cargar_movimientos_stock()
+            self._actualizar_resumen_reportes()
         else:
             messagebox.showerror("Error", msg)
 
@@ -790,6 +1467,7 @@ class AplicacionGUI:
         frame_top = ctk.CTkFrame(self.tab_reps, fg_color="transparent")
         frame_top.pack(fill='x', padx=14, pady=(2, 4))
         reportes = (
+            ("ventas", "Ventas y detalles"),
             ("diarias", "Ventas diarias"),
             ("top", "Más vendidos"),
             ("stock", "Stock bajo"),
@@ -841,6 +1519,39 @@ class AplicacionGUI:
             height=36,
         ).pack(side='left', padx=12, pady=8)
 
+        for etiqueta_rango, dias in (("Hoy", 0), ("7 días", 6), ("30 días", 29)):
+            ctk.CTkButton(
+                frame_fechas,
+                text=etiqueta_rango,
+                fg_color="#EEF1F4",
+                hover_color="#E1E6EB",
+                text_color=self.color_texto,
+                width=74,
+                height=32,
+                command=lambda d=dias: self._aplicar_rango_fechas(d),
+            ).pack(side='left', padx=3, pady=8)
+
+        ctk.CTkButton(
+            frame_fechas,
+            text="Exportar CSV",
+            fg_color="#EEF1F4",
+            hover_color="#E1E6EB",
+            text_color=self.color_navy,
+            height=36,
+            command=self.gui_exportar_reporte_csv,
+        ).pack(side='right', padx=(6, 14), pady=8)
+
+        self.btn_ver_detalle_venta = ctk.CTkButton(
+            frame_fechas,
+            text="🧾 Ver / Imprimir Boleta",
+            fg_color=self.color_navy,
+            hover_color="#244664",
+            text_color="#FFFFFF",
+            height=36,
+            command=self.gui_ver_detalle_venta_seleccionada,
+        )
+        self.btn_ver_detalle_venta.pack(side='right', padx=6, pady=8)
+
         panel_grafico = ctk.CTkFrame(self.tab_reps, fg_color=self.color_superficie, corner_radius=14)
         panel_grafico.pack(fill='x', padx=14, pady=(0, 6))
         ctk.CTkLabel(
@@ -864,6 +1575,7 @@ class AplicacionGUI:
         self.tree_reps = ttk.Treeview(panel_resultados, show='headings', height=16)
         self._configurar_tabla(self.tree_reps)
         self.tree_reps.pack(fill='both', expand=True, padx=12, pady=(12, 5))
+        self.tree_reps.bind("<Double-1>", lambda _e: self._doble_clic_tabla_reportes())
         self.lbl_reps_vacio = ctk.CTkLabel(
             panel_resultados,
             text="Selecciona un reporte para comenzar",
@@ -997,7 +1709,18 @@ class AplicacionGUI:
 
     def gui_mostrar_reporte(self, tipo, actualizar_resumen=True):
         self._seleccionar_reporte(tipo)
-        if tipo == "diarias":
+        if tipo == "ventas":
+            cols = ("N° Boleta", "Fecha y Hora", "Método de Pago", "Unidades", "Productos Vendidos", "Total Venta")
+            try:
+                datos = self.reps.obtener_historial_ventas_db(
+                    self.rep_fi.get().strip(),
+                    self.rep_ff.get().strip(),
+                )
+            except (ValueError, psycopg2.Error) as error:
+                messagebox.showerror("Error", f"No se pudo consultar el historial de ventas:\n{error}")
+                return
+            columnas_monetarias = {5}
+        elif tipo == "diarias":
             if actualizar_resumen and not self._actualizar_resumen_reportes():
                 return
             cols = ("Fecha", "N° Ventas", "Total Ingresos")
@@ -1027,13 +1750,23 @@ class AplicacionGUI:
             columnas_monetarias = {5}
         else:
             cols = ("Código", "Producto", "Stock Actual", "Stock Mínimo", "Faltante")
-            datos = self.reps.obtener_bajo_stock_db()
+            try:
+                datos = self.reps.obtener_bajo_stock_db()
+            except (ValueError, psycopg2.Error) as error:
+                messagebox.showerror("Error", f"No se pudo consultar el stock bajo:\n{error}")
+                return
             columnas_monetarias = set()
 
         self.tree_reps.config(columns=cols)
         for c in cols:
             self.tree_reps.heading(c, text=c)
-            self.tree_reps.column(c, width=180 if c == "Detalle" else 150, anchor='center')
+            if c == "Productos Vendidos":
+                ancho_c = 320
+            elif c == "Detalle":
+                ancho_c = 180
+            else:
+                ancho_c = 140
+            self.tree_reps.column(c, width=ancho_c, anchor='center')
 
         for item in self.tree_reps.get_children():
             self.tree_reps.delete(item)
@@ -1093,6 +1826,88 @@ class AplicacionGUI:
         else:
             self.lbl_reps_vacio.configure(text="No hay reportes para este período")
             self.lbl_reps_vacio.place(relx=0.5, rely=0.5, anchor="center")
+
+    def _doble_clic_tabla_reportes(self):
+        if self.reporte_activo == "ventas":
+            self.gui_ver_detalle_venta_seleccionada()
+
+    def gui_ver_detalle_venta_seleccionada(self):
+        if self.reporte_activo != "ventas":
+            self.gui_mostrar_reporte("ventas")
+            messagebox.showinfo(
+                "Seleccione una venta",
+                "Se cargó la sección 'Ventas y detalles'. Seleccione una fila (o haga doble clic en ella) para ver e imprimir su boleta.",
+            )
+            return
+
+        seleccion = self.tree_reps.selection()
+        if not seleccion:
+            messagebox.showwarning(
+                "Venta no seleccionada",
+                "Seleccione una venta de la tabla (o haga doble clic sobre ella) para ver e imprimir su boleta.",
+            )
+            return
+
+        valores = self.tree_reps.item(seleccion[0], "values")
+        if not valores:
+            return
+        id_venta = valores[0]
+        try:
+            encabezado, items = self.reps.obtener_detalle_venta_db(id_venta)
+        except (ValueError, psycopg2.Error) as error:
+            messagebox.showerror("Error", f"No se pudo obtener el detalle de la venta:\n{error}")
+            return
+
+        if not encabezado:
+            messagebox.showwarning("No encontrada", f"No se encontró información para la boleta #{id_venta}.")
+            return
+
+        self._mostrar_ventana_boleta(
+            id_venta=encabezado["id_venta"],
+            items=items,
+            total=encabezado["total_venta"],
+            metodo_pago=encabezado["metodo_pago"],
+            fecha_hora=encabezado["fecha_hora"],
+        )
+
+    def _aplicar_rango_fechas(self, dias_atras):
+        hoy = datetime.now()
+        inicio = (hoy - timedelta(days=dias_atras)).strftime('%d/%m/%Y')
+        fin = hoy.strftime('%d/%m/%Y')
+        self.rep_fi.delete(0, "end")
+        self.rep_fi.insert(0, inicio)
+        self.rep_ff.delete(0, "end")
+        self.rep_ff.insert(0, fin)
+        if not self._actualizar_resumen_reportes():
+            return
+        if self.reporte_activo and self.reporte_activo != "movimientos":
+            self.gui_mostrar_reporte(self.reporte_activo, actualizar_resumen=False)
+
+    def gui_exportar_reporte_csv(self):
+        filas = self.tree_reps.get_children()
+        columnas = self.tree_reps["columns"]
+        if not filas or not columnas:
+            messagebox.showwarning("Sin datos", "No hay datos en la tabla de reportes para exportar.")
+            return
+        nombre_reporte = self.reporte_activo or "reporte"
+        marca_tiempo = datetime.now().strftime("%Y%m%d_%H%M")
+        ruta = filedialog.asksaveasfilename(
+            defaultextension=".csv",
+            filetypes=[("Archivo CSV", "*.csv")],
+            initialfile=f"reporte_{nombre_reporte}_{marca_tiempo}.csv",
+            title="Guardar reporte como CSV",
+        )
+        if not ruta:
+            return
+        try:
+            with open(ruta, mode="w", newline="", encoding="utf-8-sig") as archivo:
+                escritor = csv.writer(archivo, delimiter=";")
+                escritor.writerow(columnas)
+                for item in filas:
+                    escritor.writerow(self.tree_reps.item(item, "values"))
+            messagebox.showinfo("Exportación exitosa", f"Reporte exportado correctamente en:\n{ruta}")
+        except OSError as error:
+            messagebox.showerror("Error al exportar", f"No se pudo guardar el archivo CSV:\n{error}")
 
     def al_cerrar(self):
         self._image_executor.shutdown(wait=False, cancel_futures=True)

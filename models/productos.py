@@ -1,6 +1,7 @@
 import psycopg2
 import math
 from tabulate import tabulate
+from models.imagenes_productos import generar_imagen_ia_producto
 
 CATEGORIAS_PRODUCTO = (
     "Abarrotes",
@@ -28,8 +29,17 @@ class GestorProductos:
     def _validar_producto(self, codigo_barra, nombre, descripcion, precio_compra, precio_venta, stock_inicial, stock_minimo, categoria):
         if not codigo_barra or not codigo_barra.strip():
             raise ValueError("El código de barras es obligatorio.")
+        codigo_barra = codigo_barra.strip()
+        if len(codigo_barra) > 50:
+            raise ValueError("El código de barras no puede superar los 50 caracteres.")
         if not nombre or not nombre.strip():
             raise ValueError("El nombre del producto es obligatorio.")
+        nombre = nombre.strip()
+        if len(nombre) > 100:
+            raise ValueError("El nombre del producto no puede superar los 100 caracteres.")
+        descripcion = (descripcion or '').strip()
+        if len(descripcion) > 255:
+            raise ValueError("La descripción no puede superar los 255 caracteres.")
         try:
             precio_compra = float(precio_compra)
             precio_venta = float(precio_venta)
@@ -83,7 +93,15 @@ class GestorProductos:
                     ),
                 )
             self.connection.commit()
-            return True, f"Producto '{nombre}' agregado exitosamente"
+            if hasattr(self.connection, "dsn"):
+                generar_imagen_ia_producto(
+                    codigo_barra,
+                    nombre,
+                    categoria=categoria,
+                    descripcion=descripcion,
+                    forzar=True,
+                )
+            return True, f"Producto '{nombre}' agregado exitosamente con su referencia visual IA"
         except ValueError as error:
             return False, str(error)
         except psycopg2.Error as error:
@@ -140,7 +158,7 @@ class GestorProductos:
         try:
             self.cursor.execute(
                 """
-                SELECT codigo_barra, nombre, precio_venta, stock_actual, categoria
+                SELECT codigo_barra, nombre, precio_venta, stock_actual, categoria, stock_minimo
                 FROM productos
                 WHERE activo = 'S'
                   AND (codigo_barra ILIKE %s OR nombre ILIKE %s)
@@ -155,12 +173,30 @@ class GestorProductos:
             print(f"\n✗ Error al buscar productos: {error}")
             return []
 
-    def actualizar_producto_db(self, codigo_barra, nombre, descripcion, precio_compra, precio_venta):
+    def actualizar_producto_db(
+        self,
+        codigo_barra,
+        nombre,
+        descripcion,
+        precio_compra,
+        precio_venta,
+        stock_minimo=None,
+        categoria=None,
+    ):
         try:
-            if not codigo_barra or not codigo_barra.strip():
+            if not codigo_barra or not str(codigo_barra).strip():
                 return False, "El código de barras es obligatorio."
-            if not nombre or not nombre.strip():
+            codigo_limpio = str(codigo_barra).strip()
+            if len(codigo_limpio) > 50:
+                return False, "El código de barras no puede superar los 50 caracteres."
+            if not nombre or not str(nombre).strip():
                 return False, "El nombre del producto es obligatorio."
+            nombre_limpio = str(nombre).strip()
+            if len(nombre_limpio) > 100:
+                return False, "El nombre del producto no puede superar los 100 caracteres."
+            descripcion_limpia = str(descripcion or '').strip()
+            if len(descripcion_limpia) > 255:
+                return False, "La descripción no puede superar los 255 caracteres."
             try:
                 precio_compra = float(precio_compra)
                 precio_venta = float(precio_venta)
@@ -175,16 +211,54 @@ class GestorProductos:
                 return False, "Los precios deben ser mayores a cero."
             if precio_venta < precio_compra:
                 return False, "El precio de venta no puede ser menor que el precio de compra."
-            sql = """
+
+            campos_extra = []
+            valores_extra = []
+
+            if stock_minimo is not None:
+                try:
+                    stock_minimo = int(stock_minimo)
+                except (TypeError, ValueError):
+                    return False, "El stock mínimo debe ser un número entero válido."
+                if stock_minimo < 0:
+                    return False, "El stock mínimo no puede ser negativo."
+                campos_extra.append("stock_minimo=%s")
+                valores_extra.append(stock_minimo)
+
+            if categoria is not None:
+                categoria = str(categoria).strip()
+                if categoria not in CATEGORIAS_PRODUCTO:
+                    return False, "Seleccione una categoría válida de la lista."
+                campos_extra.append("categoria=%s")
+                valores_extra.append(categoria)
+
+            set_extra = (", " + ", ".join(campos_extra)) if campos_extra else ""
+            sql = f"""
             UPDATE productos 
-            SET nombre=%s, descripcion=%s, precio_compra=%s, precio_venta=%s 
+            SET nombre=%s, descripcion=%s, precio_compra=%s, precio_venta=%s{set_extra}
             WHERE codigo_barra=%s AND activo = 'S'
             """
-            self.cursor.execute(sql, (nombre.strip(), (descripcion or '').strip(), precio_compra, precio_venta, codigo_barra.strip()))
+            parametros = (
+                nombre.strip(),
+                (descripcion or '').strip(),
+                precio_compra,
+                precio_venta,
+                *valores_extra,
+                str(codigo_barra).strip(),
+            )
+            self.cursor.execute(sql, parametros)
             if self.cursor.rowcount == 0:
                 self.connection.rollback()
                 return False, "El producto no existe o está inactivo."
             self.connection.commit()
+            if hasattr(self.connection, "dsn"):
+                generar_imagen_ia_producto(
+                    str(codigo_barra).strip(),
+                    nombre.strip(),
+                    categoria=categoria or "Otros",
+                    descripcion=(descripcion or "").strip(),
+                    forzar=True,
+                )
             return True, "Producto actualizado exitosamente"
         except psycopg2.Error as error:
             self.connection.rollback()
@@ -192,9 +266,12 @@ class GestorProductos:
 
     def eliminar_producto_db(self, codigo_barra):
         try:
+            codigo = str(codigo_barra or '').strip()
+            if not codigo:
+                return False, "El código de barras es obligatorio."
             self.cursor.execute(
                 "UPDATE productos SET activo = 'N' WHERE codigo_barra = %s AND activo = 'S'",
-                (codigo_barra,),
+                (codigo,),
             )
             if self.cursor.rowcount == 0:
                 self.connection.rollback()
@@ -207,7 +284,7 @@ class GestorProductos:
 
     def obtener_productos_db(self):
         try:
-            sql = "SELECT codigo_barra, nombre, precio_venta, stock_actual, categoria FROM productos WHERE activo = 'S' ORDER BY nombre"
+            sql = "SELECT codigo_barra, nombre, precio_venta, stock_actual, categoria, stock_minimo FROM productos WHERE activo = 'S' ORDER BY nombre"
             self.cursor.execute(sql)
             return self.cursor.fetchall()
         except psycopg2.Error as error:
@@ -261,31 +338,64 @@ class GestorProductos:
     def actualizar_producto(self, codigo_barra):
         producto = self.buscar_producto(codigo_barra)
         if not producto:
-            print("\n✗ Producto no encontrado"); return
-        
+            print("\n✗ Producto no encontrado")
+            return
+
+        codigo_real = producto['codigo_barra']
         self.mostrar_producto(producto)
         print("\nDeje en blanco para mantener el valor actual")
-        
+
         nombre = input(f"Nuevo nombre [{producto['nombre']}]: ").strip() or producto['nombre']
         descripcion = input(f"Nueva descripción [{producto['descripcion']}]: ").strip() or producto['descripcion']
-        
-        pc_input = input(f"Nuevo precio compra [{producto['precio_compra']}]: ").strip()
-        precio_compra = float(pc_input) if pc_input else producto['precio_compra']
-        
-        pv_input = input(f"Nuevo precio venta [{producto['precio_venta']}]: ").strip()
-        precio_venta = float(pv_input) if pv_input else producto['precio_venta']
-        
-        exito, msg = self.actualizar_producto_db(codigo_barra, nombre, descripcion, precio_compra, precio_venta)
+
+        try:
+            pc_input = input(f"Nuevo precio compra [{producto['precio_compra']}]: ").strip()
+            precio_compra = float(pc_input) if pc_input else producto['precio_compra']
+
+            pv_input = input(f"Nuevo precio venta [{producto['precio_venta']}]: ").strip()
+            precio_venta = float(pv_input) if pv_input else producto['precio_venta']
+
+            sm_input = input(f"Nuevo stock mínimo [{producto['stock_minimo']}]: ").strip()
+            stock_minimo = int(sm_input) if sm_input else producto['stock_minimo']
+        except ValueError:
+            print("✗ Error: Debe ingresar valores numéricos válidos para precios y stock mínimo.")
+            return
+
+        categoria = producto['categoria'] or CATEGORIAS_PRODUCTO[0]
+        print("Categorías (Enter para mantener la actual):")
+        for indice, opcion in enumerate(CATEGORIAS_PRODUCTO, start=1):
+            print(f"{indice}. {opcion}")
+        cat_input = input(f"Seleccione categoría [{categoria}]: ").strip()
+        if cat_input:
+            try:
+                seleccion = int(cat_input)
+                if not 1 <= seleccion <= len(CATEGORIAS_PRODUCTO):
+                    raise IndexError
+                categoria = CATEGORIAS_PRODUCTO[seleccion - 1]
+            except (ValueError, IndexError):
+                print("✗ Seleccione una categoría válida.")
+                return
+
+        exito, msg = self.actualizar_producto_db(
+            codigo_real,
+            nombre,
+            descripcion,
+            precio_compra,
+            precio_venta,
+            stock_minimo=stock_minimo,
+            categoria=categoria,
+        )
         print(f"\n✓ {msg}" if exito else f"\n✗ Error al actualizar: {msg}")
 
     def eliminar_producto(self, codigo_barra):
         producto = self.buscar_producto(codigo_barra)
         if not producto:
-            print("\n✗ Producto no encontrado"); return
-        
+            print("\n✗ Producto no encontrado")
+            return
+
         self.mostrar_producto(producto)
         if input("\n¿Confirmar eliminación? (S/N): ").strip().upper() == 'S':
-            exito, msg = self.eliminar_producto_db(codigo_barra)
+            exito, msg = self.eliminar_producto_db(producto['codigo_barra'])
             print(f"\n✓ {msg}" if exito else f"\n✗ Error al eliminar: {msg}")
 
     def listar_productos(self):
